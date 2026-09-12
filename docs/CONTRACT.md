@@ -76,3 +76,4 @@ BIOS reproduces the exact environment expected from standard PC BIOS implementat
 ## 4. Verification & Testing
 - `make`: Compiles `build/bios.bin` and verifies that its size does not exceed the 32 KB threshold.
 - `make test`: Packages `bios.bin` with a self-contained stub Boot Firmware (`build/stub_boot_firmware.bin`) into `build/test_rom.bin`, creates a 1MB test disk image containing `build/stub_mbr.bin`, launches QEMU with `-bios build/test_rom.bin -drive file=build/test_mbr.img,if=ide,index=0`, and validates all services end-to-end.
+

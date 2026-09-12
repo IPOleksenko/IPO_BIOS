@@ -1,11 +1,11 @@
 # IPO_BIOS Contract & Architecture Specification
 
 ## 1. Overview
-`IPO_BIOS` is an independent, bare-metal x86 BIOS service layer. It receives control from an early-stage Boot Firmware (such as `IPO_Boot_Firmware`) and provides standard BIOS runtime interrupt services (`INT 10h`, `INT 13h`, `INT 15h`, `INT 16h`) and disk discovery. It chainloads standard MBR bootloaders (including `IPO_OS/src/boot/boot.asm`) under the standard PC-AT BIOS contract.
+`IPO_BIOS` is an independent, bare-metal x86 BIOS service layer. It receives control from an early-stage Boot Firmware and provides standard BIOS runtime interrupt services (`INT 10h`, `INT 13h`, `INT 15h`, `INT 16h`) and disk discovery. It chainloads standard MBR bootloaders under the standard PC-AT BIOS contract.
 
 ```
 +-------------------------------------------------------------+
-| IPO_Boot_Firmware                                                |
+| Early-stage Boot Firmware                                        |
 +-------------------------------------------------------------+
                               |
                               v Handover (Contract 2)
@@ -24,7 +24,7 @@
                               |
                               v Handover (Contract 3)
 +-------------------------------------------------------------+
-| MBR Bootloader (e.g. IPO_OS boot.asm)                       |
+| Standard MBR Bootloader (e.g. boot.bin)                     |
 +-------------------------------------------------------------+
 ```
 

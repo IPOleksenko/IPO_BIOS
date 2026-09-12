@@ -6,7 +6,7 @@ Independent bare-metal x86 BIOS-compatible service layer for QEMU and PC-AT comp
 
 ## 📋 Architecture & Runtime Services
 
-`IPO_BIOS` executes in low memory at `0x0800:0000` (physical `0x08000`), receiving control from an early-stage bootloader (such as `IPO_Boot_Firmware`) under **Contract 2**. It provides standard PC BIOS runtime interrupt services and performs automated disk discovery and MBR handover under **Contract 3**.
+`IPO_BIOS` executes in low memory at `0x0800:0000` (physical `0x08000`), receiving control from an early-stage bootloader under **Contract 2**. It provides standard PC BIOS runtime interrupt services and performs automated disk discovery and MBR handover under **Contract 3**.
 
 ```text
 Boot Firmware Handover (CS:IP = 0x0800:0x0004)
@@ -59,25 +59,26 @@ Runs bios with built-in stub bootloader and no attached OS:
 make run
 ```
 
-### 2. Single-Argument Invocations
-* **With custom Boot Firmware / RAM Boot (`BOOT_FIRMWARE=...`):**
-  ```bash
-  make run BOOT_FIRMWARE=/home/ipoleksenko/Project/IPO_OS/IPO_Boot_Firmware/build/boot_firmware.bin
-  ```
-
-* **With OS image (`OS=...`):**
-  ```bash
-  make run OS=/home/ipoleksenko/Project/IPO_OS/build/IPO_OS.img
-  ```
-
-### 3. Combined Invocation (Boot Firmware + OS)
-Builds a ROM embedding the specified Boot Firmware and Boots the specified OS:
+### 2. Running with an External Boot Firmware
+Embeds `bios.bin` into a specified external Boot Firmware:
 ```bash
-make run BOOT_FIRMWARE=/home/ipoleksenko/Project/IPO_OS/IPO_Boot_Firmware/build/boot_firmware.bin OS=/home/ipoleksenko/Project/IPO_OS/build/IPO_OS.img
+make run BOOT_FIRMWARE=path/to/boot_firmware.bin
+```
+
+### 3. Running with an OS Disk Image
+Attaches a raw storage image as primary IDE master (`0x80`):
+```bash
+make run OS=path/to/disk.img
+```
+
+### 4. Running with Boot Firmware and OS Image
+Builds a ROM embedding the specified Boot Firmware and boots the target OS:
+```bash
+make run BOOT_FIRMWARE=path/to/boot_firmware.bin OS=path/to/disk.img
 ```
 
 ### 🔊 Audio Configuration
-By default, QEMU connects the PC Speaker emulation to PulseAudio/PipeWire (`AUDIO=pa`). You can customize the audio driver:
+By default, QEMU connects the PC Speaker emulation to PulseAudio/PipeWire (`AUDIO=pa`). You can customize or disable the audio driver:
 ```bash
 make run AUDIO=alsa ...   # Use ALSA
 make run AUDIO=sdl ...    # Use SDL audio

@@ -1,5 +1,6 @@
 ; stub_boot_firmware.asm — Self-contained minimal Boot Firmware for standalone BIOS testing
-; Does not depend on IPO_Boot_Firmware project sources
+; Does not depend on external Boot Firmware project sources
+
 
 BITS 16
 ORG 0xF800

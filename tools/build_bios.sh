@@ -30,7 +30,7 @@ fi
 rom_input_size=$(stat -c %s "$BOOT_FIRMWARE_BIN")
 
 if [ "$rom_input_size" -eq "$ROMSIZE" ]; then
-    # Input is already a full 256KB Boot Firmware (e.g. IPO_Boot_Firmware)
+    # Input is already a full 256KB Boot Firmware image
     # Copy it to output and embed bios.bin at FW_OFFSET
     cp "$BOOT_FIRMWARE_BIN" "$OUTPUT_ROM"
     fw_size=$(stat -c %s "$FW_BIN")

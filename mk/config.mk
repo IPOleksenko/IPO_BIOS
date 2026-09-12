@@ -21,6 +21,7 @@ TESTS   := tests
 
 BIOS_BIN := $(BUILD)/bios.bin
 BIOS_ROM := $(BUILD)/bios_rom.bin
+RUN_ROM      := $(BUILD)/bios_run_rom.bin
 TEST_ROM     := $(BUILD)/test_rom.bin
 TEST_MBR     := $(BUILD)/test_mbr.img
 
@@ -50,13 +51,35 @@ ASM_FLAGS := -f bin -I$(INC) -I$(SRC)
 #                 EMULATION RUN ARGUMENTS
 # =============================================================================
 
+# Boot Firmware / RAM Boot binary to embed into ROM (optional: make run BOOT_FIRMWARE=/path/to/boot_firmware.bin)
+BOOT_FIRMWARE   ?=
+RAMBOOT   ?= $(BOOT_FIRMWARE)
+RAM_BOOT  ?= $(RAMBOOT)
+ROM_BOOT  ?= $(RAM_BOOT)
+ROM_BIN   ?= $(ROM_BOOT)
+
+# Resolve convenience shorthands (e.g. BOOT_FIRMWARE=1, RAMBOOT=default)
+ifeq ($(ROM_BIN),1)
+ROM_BIN := ../IPO_Boot_Firmware/build/boot_firmware_template.bin
+else ifeq ($(ROM_BIN),default)
+ROM_BIN := ../IPO_Boot_Firmware/build/boot_firmware_template.bin
+endif
+
 # Target OS storage media (optional argument: make run OS=/path/to/disk.img)
 OS       ?=
 OS_IMAGE ?= $(OS)
 MEM      ?= 8192
 
+# Determine active ROM for emulation:
+# If Boot Firmware / RAM boot is provided, build RUN_ROM; otherwise run standalone BIOS_ROM
+ifeq ($(ROM_BIN),)
+TARGET_ROM := $(BIOS_ROM)
+else
+TARGET_ROM := $(RUN_ROM)
+endif
+
 # Base QEMU flags for running BIOS BIOS
-QEMU_FLAGS := -M pc -m $(MEM) -bios $(BIOS_ROM) -serial stdio
+QEMU_FLAGS := -M pc -m $(MEM) -bios $(TARGET_ROM) -serial stdio
 
 # If an OS storage media image is supplied, attach it as primary IDE master (disk 0x80)
 ifneq ($(OS_IMAGE),)

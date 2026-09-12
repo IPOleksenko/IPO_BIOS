@@ -18,6 +18,33 @@ $(BIOS_BIN): $(SRCS)
 $(BIOS_ROM): $(BIOS_BIN) $(BUILD)/stub_boot_firmware.bin $(TOOLS)/build_bios.sh
 	$(TOOLS)/build_bios.sh $(BIOS_BIN) $(BUILD)/stub_boot_firmware.bin $@
 
+# Build customized ROM embedding this bios into specified Boot Firmware / RAM boot
+$(RUN_ROM): $(BIOS_BIN) $(TOOLS)/build_bios.sh
+	@rom_target="$(ROM_BIN)"; \
+	if [ -d "$$rom_target" ]; then \
+		if [ -f "$$rom_target/build/boot_firmware_template.bin" ]; then \
+			rom_target="$$rom_target/build/boot_firmware_template.bin"; \
+		elif [ -f "$$rom_target/build/boot_firmware.bin" ]; then \
+			rom_target="$$rom_target/build/boot_firmware.bin"; \
+		else \
+			echo "[IPO_BIOS] Building Boot Firmware in $$rom_target..."; \
+			$(MAKE) -C "$$rom_target" boot_firmware || exit 1; \
+			rom_target="$$rom_target/build/boot_firmware_template.bin"; \
+		fi; \
+	fi; \
+	if [ ! -f "$$rom_target" ]; then \
+		if [ "$$rom_target" = "../IPO_Boot_Firmware/build/boot_firmware_template.bin" ] && [ -d "../IPO_Boot_Firmware" ]; then \
+			echo "[IPO_BIOS] Building IPO_Boot_Firmware..."; \
+			$(MAKE) -C ../IPO_Boot_Firmware boot_firmware || exit 1; \
+		fi; \
+	fi; \
+	if [ ! -f "$$rom_target" ]; then \
+		echo "ERROR: Boot Firmware / RAM boot image '$$rom_target' not found!" >&2; \
+		echo "Usage: make run [BOOT_FIRMWARE=path/to/boot_firmware.bin] [OS=path/to/os.img]" >&2; \
+		exit 1; \
+	fi; \
+	$(TOOLS)/build_bios.sh $(BIOS_BIN) "$$rom_target" $@
+
 # -----------------------------------------------------------------------------
 # Standalone Testing Artifacts
 # -----------------------------------------------------------------------------

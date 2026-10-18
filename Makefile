@@ -9,6 +9,6 @@ include mk/bios.mk
 include mk/run.mk
 include mk/clean.mk
 
-all: bios $(BIOS_ROM)
+all: bios
 
-.PHONY: all bios run test clean
+.PHONY: all bios run clean

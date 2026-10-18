@@ -4,51 +4,33 @@
 
 bios: $(BIOS_BIN)
 
+# 1. Compile pure bios payload (< 32 KB) conforming to Contract 1 & Contract 2
 $(BIOS_BIN): $(SRCS)
 	@mkdir -p $(BUILD)
 	$(ASM) $(ASM_FLAGS) $(SRC)/entry.asm -o $@
 	@size=$$(stat -c %s $@); \
-	echo "[IPO_BIOS] Binary generated: $@ ($$size bytes)"; \
+	echo "[IPO_BIOS] BIOS payload generated: $@ ($$size bytes)"; \
 	if [ $$size -gt 32768 ]; then \
-		echo "ERROR: bios.bin exceeds 32KB limit ($$size bytes)!" >&2; \
+		echo "ERROR: bios.bin exceeds 32KB payload limit ($$size bytes)!" >&2; \
 		exit 1; \
 	fi
 
-# Build bootable ROM embedding this bios for standalone execution / testing
-$(BIOS_ROM): $(BIOS_BIN) $(BUILD)/stub_boot_firmware.bin $(TOOLS)/build_bios.sh
-	$(TOOLS)/build_bios.sh $(BIOS_BIN) $(BUILD)/stub_boot_firmware.bin $@
+ifneq ($(ROM_BIN),)
+.PHONY: $(BIOS_ROM)
+endif
 
-# Build customized ROM embedding this bios into specified Boot Firmware
-$(RUN_ROM): $(BIOS_BIN) $(TOOLS)/build_bios.sh
+# 2. Build bootable ROM image for QEMU emulation or hardware flashing
+$(BIOS_ROM): $(BIOS_BIN) $(TOOLS)/build_rom.py
+	@mkdir -p $(BUILD)
 	@rom_target="$(ROM_BIN)"; \
-	if [ ! -f "$$rom_target" ]; then \
-		echo "ERROR: Boot Firmware image '$$rom_target' not found!" >&2; \
-		echo "Usage: make run [BOOT_FIRMWARE=path/to/boot_firmware.bin] [OS=path/to/disk.img]" >&2; \
-		exit 1; \
-	fi; \
-	$(TOOLS)/build_bios.sh $(BIOS_BIN) "$$rom_target" $@
+	if [ -n "$$rom_target" ]; then \
+		if [ ! -f "$$rom_target" ]; then \
+			echo "ERROR: Boot Firmware image '$$rom_target' not found!" >&2; \
+			exit 1; \
+		fi; \
+		$(PYTHON) $(TOOLS)/build_rom.py $(BIOS_BIN) $@ --boot-firmware "$$rom_target"; \
+	else \
+		$(PYTHON) $(TOOLS)/build_rom.py $(BIOS_BIN) $@; \
+	fi
 
-# -----------------------------------------------------------------------------
-# Standalone Testing Artifacts
-# -----------------------------------------------------------------------------
-$(BUILD)/stub_boot_firmware.bin: $(TESTS)/stub_boot_firmware.asm
-	@mkdir -p $(BUILD)
-	$(ASM) -f bin -o $@ $<
-
-$(BUILD)/stub_mbr.bin: $(TESTS)/stub_mbr.asm
-	@mkdir -p $(BUILD)
-	$(ASM) -f bin -o $@ $<
-
-$(TEST_MBR): $(BUILD)/stub_mbr.bin
-	@mkdir -p $(BUILD)
-	cp $< $@
-	truncate -s 1M $@
-
-$(TEST_ROM): $(BIOS_BIN) $(BUILD)/stub_boot_firmware.bin $(TOOLS)/build_bios.sh
-	$(TOOLS)/build_bios.sh $(BIOS_BIN) $(BUILD)/stub_boot_firmware.bin $@
-
-test: $(TEST_ROM) $(TEST_MBR)
-	$(TESTS)/run_qemu_test.sh $(TEST_ROM) $(TEST_MBR)
-
-.PHONY: bios test
-
+.PHONY: bios

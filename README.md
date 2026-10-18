@@ -40,11 +40,11 @@ OS Handover (Contract 3: Standard PC BIOS MBR Handover)
 ## 🛠️ Build Commands
 
 ```bash
-# Compile bios binary and construct default standalone ROM
-make
+# Install required build tools, QEMU, and hardware flashing dependencies
+./install-dependencies.sh
 
-# Run automated headless verification test in QEMU (validates IVT, INT 10h/13h/15h, MBR chainload)
-make test
+# Compile bios binary and construct production ROM
+make
 
 # Clean all build artifacts
 make clean
@@ -57,13 +57,13 @@ make clean
 `make run` allows isolated bios execution, custom Boot Firmware integration, and booting operating system storage media:
 
 ### 1. Standalone Execution (No arguments)
-Runs bios with built-in stub bootloader and no attached OS:
+Runs bios in QEMU using standalone production ROM (`build/bios.bin`):
 ```bash
 make run
 ```
 
 ### 2. Running with an External Boot Firmware
-Embeds `bios.bin` into a specified external Boot Firmware:
+Embeds the bios payload into a specified external Boot Firmware (e.g. `IPO_Boot_Firmware`) under Contract 2:
 ```bash
 make run BOOT_FIRMWARE=path/to/boot_firmware.bin
 ```
@@ -94,11 +94,8 @@ make run AUDIO=none ...   # Disable audio connection
 
 | File | Size | Description |
 | :--- | :--- | :--- |
-| `build/bios.bin` | < 32 KB | Assembled BIOS payload (starts with `'IPOF'` signature) |
-| `build/bios_rom.bin` | 262,144 B | Default 256 KB ROM embedding `bios.bin` and an internal stub Boot Firmware |
-| `build/bios_run_rom.bin` | 262,144 B | Custom 256 KB ROM generated when embedding an external Boot Firmware |
-| `build/test_rom.bin` | 262,144 B | Dedicated testing ROM image used by `make test` |
-| `build/test_mbr.img` | 1,048,576 B | 1 MB test disk image embedding MBR validation code for `make test` |
+| `build/bios.bin` | < 32 KB | Assembled BIOS payload (starts with `'IPOF'` signature). Standard input artifact consumed by `IPO_Boot_Firmware`. |
+| `build/bios.rom` | 256 KB+ | Complete BIOS ROM image for direct QEMU execution (`make run`) or physical flash chip programming. |
 
 ---
 

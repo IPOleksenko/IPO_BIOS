@@ -3,6 +3,7 @@
 # =============================================================================
 
 ASM     := nasm
+PYTHON  := python3
 QEMU    := qemu-system-i386
 
 # =============================================================================
@@ -13,17 +14,17 @@ SRC     := src
 BUILD   := build
 INC     := include
 TOOLS   := tools
-TESTS   := tests
 
 # =============================================================================
 #                 OUTPUT ARTIFACTS
 # =============================================================================
 
+# BIOS payload binary (strictly < 32 KB, consumed by IPO_Boot_Firmware)
 BIOS_BIN := $(BUILD)/bios.bin
-BIOS_ROM := $(BUILD)/bios_rom.bin
-RUN_ROM      := $(BUILD)/bios_run_rom.bin
-TEST_ROM     := $(BUILD)/test_rom.bin
-TEST_MBR     := $(BUILD)/test_mbr.img
+
+# Full ROM image for direct QEMU execution or physical chip flashing
+BIOS_ROM := $(BUILD)/bios.rom
+TARGET_ROM   := $(BIOS_ROM)
 
 # =============================================================================
 #                 SOURCES
@@ -57,7 +58,7 @@ ASM_FLAGS := -f bin -I$(INC) -I$(SRC)
 #                 EMULATION RUN ARGUMENTS
 # =============================================================================
 
-# Boot Firmware binary to embed into ROM (optional: make run BOOT_FIRMWARE=/path/to/boot_firmware.bin)
+# External Boot Firmware binary to embed into ROM (optional: make run BOOT_FIRMWARE=/path/to/boot_firmware.bin)
 BOOT_FIRMWARE   ?=
 RAMBOOT   ?= $(BOOT_FIRMWARE)
 RAM_BOOT  ?= $(RAMBOOT)
@@ -69,14 +70,6 @@ OS       ?=
 OS_IMAGE ?= $(OS)
 CPU      ?= pentium3
 MEM      ?= 512
-
-# Determine active ROM for emulation:
-# If Boot Firmware is provided, build RUN_ROM; otherwise run standalone BIOS_ROM
-ifeq ($(ROM_BIN),)
-TARGET_ROM := $(BIOS_ROM)
-else
-TARGET_ROM := $(RUN_ROM)
-endif
 
 # Base QEMU flags for running BIOS BIOS
 QEMU_FLAGS := -M pc -cpu $(CPU) -m $(MEM) -bios $(TARGET_ROM) -serial stdio

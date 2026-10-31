@@ -2,11 +2,11 @@
 #                 BIOS BUILD RULES
 # =============================================================================
 
-bios: $(BIOS_BIN)
+bios: $(BIOS_ROM)
 
 # 1. Compile pure bios payload (< 32 KB) conforming to Contract 1 & Contract 2
 $(BIOS_BIN): $(SRCS)
-	@mkdir -p $(BUILD)
+	@mkdir -p $(BIN)
 	$(ASM) $(ASM_FLAGS) $(SRC)/entry.asm -o $@
 	@size=$$(stat -c %s $@); \
 	echo "[IPO_BIOS] BIOS payload generated: $@ ($$size bytes)"; \

@@ -12,6 +12,7 @@ QEMU    := qemu-system-i386
 
 SRC     := src
 BUILD   := build
+BIN     := $(BUILD)/.bin
 INC     := include
 TOOLS   := tools
 
@@ -20,7 +21,7 @@ TOOLS   := tools
 # =============================================================================
 
 # BIOS payload binary (strictly < 32 KB, consumed by IPO_Boot_Firmware)
-BIOS_BIN := $(BUILD)/bios.bin
+BIOS_BIN := $(BIN)/bios.bin
 
 # Full ROM image for direct QEMU execution or physical chip flashing
 BIOS_ROM := $(BUILD)/bios.rom

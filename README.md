@@ -57,7 +57,7 @@ make clean
 `make run` allows isolated bios execution, custom Boot Firmware integration, and booting operating system storage media:
 
 ### 1. Standalone Execution (No arguments)
-Runs bios in QEMU using standalone production ROM (`build/bios.bin`):
+Runs bios in QEMU using standalone production ROM (`build/bios.rom`):
 ```bash
 make run
 ```
@@ -94,7 +94,7 @@ make run AUDIO=none ...   # Disable audio connection
 
 | File | Size | Description |
 | :--- | :--- | :--- |
-| `build/bios.bin` | < 32 KB | Assembled BIOS payload (starts with `'IPOF'` signature). Standard input artifact consumed by `IPO_Boot_Firmware`. |
+| `build/.bin/bios.bin` | < 32 KB | Assembled BIOS payload (starts with `'IPOF'` signature). Standard input artifact consumed by `IPO_Boot_Firmware`. |
 | `build/bios.rom` | 256 KB+ | Complete BIOS ROM image for direct QEMU execution (`make run`) or physical flash chip programming. |
 
 ---

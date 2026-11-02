@@ -4,7 +4,7 @@
 
 BITS 16
 
-%include "contract.inc"
+%include "boot_constants.inc"
 
 ; =============================================================================
 ; nvme_init — Initialize NVMe Controller discovered by PCI scan

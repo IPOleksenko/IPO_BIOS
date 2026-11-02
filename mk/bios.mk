@@ -2,10 +2,10 @@
 #                 BIOS BUILD RULES
 # =============================================================================
 
-bios: $(BIOS_ROM)
+bios: $(BIOS_BIN)
 
-# 1. Compile pure bios payload (< 32 KB) conforming to Contract 1 & Contract 2
-$(BIOS_BIN): $(SRCS)
+# 1. Compile bios payload (up to 32 KiB) for the documented boot handoff interface
+$(BIOS_PAYLOAD): $(SRCS)
 	@mkdir -p $(BIN)
 	$(ASM) $(ASM_FLAGS) $(SRC)/entry.asm -o $@
 	@size=$$(stat -c %s $@); \
@@ -16,11 +16,11 @@ $(BIOS_BIN): $(SRCS)
 	fi
 
 ifneq ($(ROM_BIN),)
-.PHONY: $(BIOS_ROM)
+.PHONY: $(BIOS_BIN)
 endif
 
-# 2. Build bootable ROM image for QEMU emulation or hardware flashing
-$(BIOS_ROM): $(BIOS_BIN) $(TOOLS)/build_rom.py
+# 2. Build bootable binary image for QEMU emulation or hardware flashing
+$(BIOS_BIN): $(BIOS_PAYLOAD) $(TOOLS)/build_rom.py
 	@mkdir -p $(BUILD)
 	@rom_target="$(ROM_BIN)"; \
 	if [ -n "$$rom_target" ]; then \
@@ -28,9 +28,9 @@ $(BIOS_ROM): $(BIOS_BIN) $(TOOLS)/build_rom.py
 			echo "ERROR: Boot Firmware image '$$rom_target' not found!" >&2; \
 			exit 1; \
 		fi; \
-		$(PYTHON) $(TOOLS)/build_rom.py $(BIOS_BIN) $@ --boot-firmware "$$rom_target"; \
+		$(PYTHON) $(TOOLS)/build_rom.py $(BIOS_PAYLOAD) $@ --boot-firmware "$$rom_target"; \
 	else \
-		$(PYTHON) $(TOOLS)/build_rom.py $(BIOS_BIN) $@; \
+		$(PYTHON) $(TOOLS)/build_rom.py $(BIOS_PAYLOAD) $@; \
 	fi
 
 .PHONY: bios

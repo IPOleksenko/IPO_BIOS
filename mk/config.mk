@@ -20,12 +20,12 @@ TOOLS   := tools
 #                 OUTPUT ARTIFACTS
 # =============================================================================
 
-# BIOS payload binary (strictly < 32 KB, consumed by IPO_Boot_Firmware)
-BIOS_BIN := $(BIN)/bios.bin
+# BIOS payload binary (up to 32 KiB, for embedding in a compatible Boot Firmware image)
+BIOS_PAYLOAD := $(BIN)/bios.bin
 
-# Full ROM image for direct QEMU execution or physical chip flashing
-BIOS_ROM := $(BUILD)/bios.rom
-TARGET_ROM   := $(BIOS_ROM)
+# Full binary image for direct QEMU execution or physical chip flashing
+BIOS_BIN := $(BUILD)/bios.bin
+TARGET_BIN   := $(BIOS_BIN)
 
 # =============================================================================
 #                 SOURCES
@@ -33,7 +33,7 @@ TARGET_ROM   := $(BIOS_ROM)
 
 SRCS    := $(SRC)/entry.asm \
            $(SRC)/pci_scan.asm \
-           $(SRC)/vbios.asm \
+           $(SRC)/video_option_rom.asm \
            $(SRC)/ahci.asm \
            $(SRC)/nvme.asm \
            $(SRC)/usb_ehci.asm \
@@ -47,7 +47,7 @@ SRCS    := $(SRC)/entry.asm \
            $(SRC)/chainload.asm \
            $(SRC)/font8x16.bin \
            $(SRC)/vga_dac.bin \
-           $(INC)/contract.inc
+           $(INC)/boot_constants.inc
 
 # =============================================================================
 #                 FLAGS
@@ -72,8 +72,8 @@ OS_IMAGE ?= $(OS)
 CPU      ?= pentium3
 MEM      ?= 512
 
-# Base QEMU flags for running BIOS BIOS
-QEMU_FLAGS := -M pc -cpu $(CPU) -m $(MEM) -bios $(TARGET_ROM) -serial stdio
+# Base QEMU flags for running the bios image
+QEMU_FLAGS := -M pc -cpu $(CPU) -m $(MEM) -bios $(TARGET_BIN) -serial stdio
 
 # Audio configuration for PC Speaker
 AUDIO ?= pa

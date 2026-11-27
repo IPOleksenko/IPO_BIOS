@@ -51,6 +51,7 @@ SCRATCH_MEM_FLAG       equ 0x0510   ; byte: 1 = memory already detected
 SCRATCH_TOTAL_RAM      equ 0x0514   ; dword: total low RAM in bytes (clamped <= TOLUD)
 SCRATCH_RAM_1_16M      equ 0x0518   ; word: RAM 1-16 MiB in KiB
 SCRATCH_RAM_ABOVE16    equ 0x051A   ; word: RAM above 16 MiB in 64 KiB blocks
+SCRATCH_CPU_BITS       equ 0x051E   ; byte: detected max CPU bitness (16, 32, or 64)
 SCRATCH_ACPI_BASE      equ 0x0520   ; dword: physical base of 128 KiB ACPI table block
 SCRATCH_ACPI_TOP       equ 0x0524   ; dword: low RAM top before ACPI reservation
 SCRATCH_CPU_COUNT      equ 0x0528   ; word: discovered hardware CPU count

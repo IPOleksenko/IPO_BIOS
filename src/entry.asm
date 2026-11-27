@@ -13,14 +13,39 @@ bios_entry:
     cli
     cld
 
+    xor     ax, ax
+    mov     ss, ax
+    mov     sp, FW_STACK_PTR
+    mov     es, ax
+
+    ; Before performing any 32-bit operation, check the handoff flag for 16-bit mode or poll bits 12–15 of the FLAGS register.
+    cmp     byte [es:SCRATCH_CPU_BITS], 16
+    je      fw_16bit_mode
+    pushf
+    pop     ax
+    mov     cx, ax
+    and     ax, 0x0FFF
+    push    ax
+    popf
+    pushf
+    pop     ax
+    and     ax, 0xF000
+    cmp     ax, 0xF000
+    je      fw_16bit_mode
+    or      cx, 0x7000
+    push    cx
+    popf
+    pushf
+    pop     ax
+    and     cx, 0x0FFF
+    push    cx
+    popf
+    test    ax, 0x7000
+    jz      fw_16bit_mode
+
     mov     ax, cs
     mov     ds, ax
     mov     es, ax
-
-    xor     ax, ax
-    mov     ss, ax
-    xor     esp, esp
-    mov     sp, FW_STACK_PTR
 
     call    serial_init
     call    ivt_setup
@@ -113,6 +138,96 @@ bios_entry:
 
 .storage_init_done:
     jmp     chainload_boot
+
+; Pure 16-bit Real Mode path for CPUs.
+fw_16bit_mode:
+    mov     ax, cs
+    mov     ds, ax
+    call    serial_init
+
+    ; Install minimal pure 16-bit INT 10h teletype (AH=0Eh) -> COM1 stub in IVT
+    xor     ax, ax
+    mov     es, ax
+    mov     word [es:0x0040], int10_16bit_stub
+    mov     word [es:0x0042], cs
+
+    mov     si, msg_fw_16bit
+    call    fw_log
+
+    ; Read MBR sector 0 (CHS 0/0/1, LBA 0) via pure 16-bit ATA PIO
+    mov     dx, ATA_PRI_DRIVE_HEAD
+    mov     al, 0xE0                        ; Drive 0, LBA=1, LBA27..24=0
+    out     dx, al
+    mov     dx, ATA_PRI_SEC_CNT
+    mov     al, 1
+    out     dx, al
+    mov     dx, ATA_PRI_LBA_LO
+    xor     al, al
+    out     dx, al
+    mov     dx, ATA_PRI_LBA_MID
+    out     dx, al
+    mov     dx, ATA_PRI_LBA_HI
+    out     dx, al
+    mov     dx, ATA_PRI_STATUS
+    mov     al, 0x20                        ; READ SECTORS
+    out     dx, al
+
+    mov     bx, 32
+.ata16_wait_outer:
+    mov     cx, 0xFFFF
+.ata16_wait:
+    in      al, dx
+    test    al, 0x80                        ; BSY
+    jnz     .ata16_next
+    test    al, 0x01                        ; ERR
+    jnz     .no_16bit_boot
+    test    al, 0x08                        ; DRQ
+    jnz     .ata16_drq_ok
+.ata16_next:
+    loop    .ata16_wait
+    dec     bx
+    jnz     .ata16_wait_outer
+    jmp     .no_16bit_boot
+
+.ata16_drq_ok:
+    mov     dx, ATA_PRI_DATA
+    mov     di, MBR_OFF
+    mov     cx, 256
+    cld
+    rep     insw
+
+    cmp     word [es:0x7DFE], MBR_MAGIC
+    jne     .no_16bit_boot
+
+    xor     ax, ax
+    mov     ds, ax
+    mov     es, ax
+    mov     ss, ax
+    mov     sp, MBR_OFF
+    mov     dl, 0x80
+    sti
+    jmp     MBR_SEG:MBR_OFF
+
+.no_16bit_boot:
+    mov     si, msg_fw_16bit_halt
+    call    fw_log
+.halt16:
+    hlt
+    jmp     .halt16
+
+int10_16bit_stub:
+    cmp     ah, 0x0E
+    jne     .done
+    cmp     al, 10
+    jne     .tx
+    push    ax
+    mov     al, 13
+    call    serial_tx_char
+    pop     ax
+.tx:
+    call    serial_tx_char
+.done:
+    iret
 
 ; COM1 UART init and polling output
 serial_init:
@@ -278,3 +393,5 @@ msg_pci_ready   db "[IPO_BIOS] PCI bus enumeration completed", 10, 0
 msg_ahci_ready  db "[IPO_BIOS] SATA AHCI controller active (Drive 0x80 linked to SATA)", 10, 0
 msg_nvme_ready  db "[IPO_BIOS] NVMe controller active (NVM Express storage drive linked)", 10, 0
 msg_usb_ready   db "[IPO_BIOS] USB Mass Storage active (Drive 0x82 linked to USB)", 10, 0
+msg_fw_16bit    db "[IPO_BIOS] 16-bit CPU mode active. Reading MBR via 16-bit ATA PIO...", 10, 0
+msg_fw_16bit_halt db "[IPO_BIOS] No bootable 16-bit MBR found. System halted.", 10, 0

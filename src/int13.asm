@@ -435,18 +435,25 @@ ata_read_one_sector:
     ret
 
 ata_wait_not_busy:
+    push    bx
     push    cx
+    mov     bx, 32
+.outer_bsy:
     mov     cx, 0xFFFF
 .loop_bsy:
     in      al, dx
     test    al, 0x80                        ; BSY
     jz      .not_busy_ok
     loop    .loop_bsy
+    dec     bx
+    jnz     .outer_bsy
     pop     cx
+    pop     bx
     stc
     ret
 .not_busy_ok:
     pop     cx
+    pop     bx
     clc
     ret
 
@@ -524,6 +531,10 @@ ata_wait_ready:
     ret
 
 ata_wait_drq:
+    push    bx
+    push    cx
+    mov     bx, 32
+.outer_drq:
     mov     cx, 0xFFFF
 .loop_drq:
     in      al, dx
@@ -535,9 +546,15 @@ ata_wait_drq:
     jnz     .drq_ok
 .next_drq:
     loop    .loop_drq
+    dec     bx
+    jnz     .outer_drq
 .drq_err:
+    pop     cx
+    pop     bx
     stc
     ret
 .drq_ok:
+    pop     cx
+    pop     bx
     clc
     ret

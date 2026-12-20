@@ -81,11 +81,11 @@ ivt_setup:
     mov     word [es:0x0070], default_int_handler ; INT 1Ch timer hook
     mov     word [es:0x0072], bx
 
-    ; Populate BDA at 0x0040:0x0000
+    ; Populate BDA at 0x0040:0x0000 (64 KiB reserved EBDA at 0x90000..0x9FFFF; RSDP at 0x90000)
     mov     word [es:0x0400], 0x03F8            ; COM1 base port
-    mov     word [es:0x040E], 0x9FC0            ; EBDA segment
+    mov     word [es:0x040E], EBDA_RSVD_SEG     ; EBDA segment (0x9000)
     mov     word [es:0x0410], 0x4223            ; Equipment word: 80x25 color, mouse, FPU, floppy
-    mov     word [es:0x0413], 640               ; Base RAM = 640 KiB
+    mov     word [es:0x0413], EBDA_RSVD_KB      ; Base RAM = 576 KiB (matches E820 entry 0)
     mov     byte [es:0x0417], 0                 ; Keyboard shift flags
     mov     word [es:0x041A], 0x001E            ; Kbd ring head
     mov     word [es:0x041C], 0x001E            ; Kbd ring tail
@@ -106,17 +106,21 @@ ivt_setup:
     mov     al, 0x11                            ; ICW1: edge, cascade, ICW4
     out     0x20, al
     out     0xA0, al
+    in      al, 0x80
     mov     al, 0x08                            ; ICW2 master
     out     0x21, al
     mov     al, 0x70                            ; ICW2 slave
     out     0xA1, al
+    in      al, 0x80
     mov     al, 0x04                            ; ICW3: slave on IRQ 2
     out     0x21, al
     mov     al, 0x02                            ; ICW3: cascade ID 2
     out     0xA1, al
+    in      al, 0x80
     mov     al, 0x01                            ; ICW4: standard PC mode
     out     0x21, al
     out     0xA1, al
+    in      al, 0x80
 
     ; Unmask IRQ 0 (timer), IRQ 1 (keyboard), IRQ 2 (cascade)
     mov     al, 0xF8

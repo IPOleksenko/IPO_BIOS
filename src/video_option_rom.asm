@@ -1,4 +1,6 @@
 ; Map and execute PCI display Expansion ROM at 0xC000:0003, chaining INT 10h -> INT 42h.
+; Expansion ROM BAR (reg 0x30) is placed temporarily in high 32-bit PCI MMIO space
+; (above DRAM, below 0xFEC00000) so it never collides with legacy 0xC0000 Shadow DRAM.
 
 BITS 16
 
@@ -14,18 +16,24 @@ video_option_rom_init:
     cmp     byte [es:SCRATCH_VGA_FOUND], 1
     jne     .no_video_rom
 
+    ; Inspect host bridge (0:0.0) so we only touch PAM registers on Intel chipsets
+    ; and pick legacy (0x5A/0x5B, incl. i440BX 0x7190/0x7192) vs PCIe MCH (0x91/0x92).
+    xor     eax, eax
+    call    pci_read_dword
+    xor     ebp, ebp                        ; BP = DID, bit 31 = Intel host, bit 30 = shadowed
+    cmp     ax, 0x8086
+    jne     .host_done
+    shr     eax, 16
+    mov     bp, ax
+    bts     ebp, 31
+.host_done:
+
     movzx   eax, byte [es:SCRATCH_VGA_BUS]
     shl     eax, 16
     movzx   edx, byte [es:SCRATCH_VGA_DEVFN]
     shl     edx, 8
     or      eax, edx
-    mov     esi, eax                        ; base PCI address
-
-    ; Map Expansion ROM BAR (reg 0x30) to 0x000C0000 with decode enable (bit 0)
-    mov     eax, esi
-    or      eax, 0x30
-    mov     ecx, 0x000C0001
-    call    pci_write_dword
+    mov     esi, eax                        ; ESI = base PCI address
 
     ; Enable I/O + MMIO decode in Command (reg 0x04)
     mov     eax, esi
@@ -37,11 +45,60 @@ video_option_rom_init:
     or      eax, 0x04
     call    pci_write_dword
 
-    ; Probe 0xAA55 ROM header at 0xC000:0x0000
-    mov     ax, 0xC000
-    mov     es, ax
-    mov     ax, [es:0]
+    ; Size Expansion ROM BAR (reg 0x30) with decode bit 0 kept disabled
+    mov     eax, esi
+    or      eax, 0x30
+    mov     ecx, 0xFFFFFFFE
+    call    pci_write_dword
+    mov     eax, esi
+    or      eax, 0x30
+    call    pci_read_dword
+    mov     edi, eax
+    mov     eax, esi
+    or      eax, 0x30
+    xor     ecx, ecx
+    call    pci_write_dword
 
+    and     edi, 0xFFFFF800
+    test    edi, edi
+    jz      .legacy_c000_check
+    cmp     edi, 0xFFFFF800
+    je      .legacy_c000_check
+
+    mov     edx, edi
+    not     edx
+    inc     edx                             ; EDX = ROM BAR aperture size (fits inside MMIO32 window)
+    cmp     edx, 512
+    jb      .legacy_c000_check
+
+    ; Temporarily allocate ROM BAR in high MMIO below IOAPIC/LAPIC (0xFEBF0000).
+    ; Devices behind P2P bridges (bus != 0) would sit outside the closed bridge window,
+    ; so fall back to legacy 0xC0000 shadowing on secondary buses.
+    test    esi, 0x00FF0000
+    jnz     .legacy_c000_check
+    mov     ebx, [es:SCRATCH_PCI_MMIO_NEXT]
+    lea     eax, [edx - 1]
+    add     ebx, eax
+    jc      .legacy_c000_check
+    not     eax
+    and     ebx, eax                        ; EBX = aligned rom_base
+    mov     ecx, ebx
+    add     ecx, edx
+    jc      .legacy_c000_check
+    cmp     ecx, 0xFEBF0000
+    ja      .legacy_c000_check
+
+    mov     eax, esi
+    or      eax, 0x30
+    mov     ecx, ebx
+    or      ecx, 0x01                       ; enable Expansion ROM decode
+    call    pci_write_dword
+
+    ; Load FS with a 4 GiB flat descriptor so we can read high MMIO directly
+    call    enable_unreal_mode
+
+    a32 mov ax, [fs:ebx]
+    pushad
     push    ax
     mov     si, msg_dbg_video_rom_sig
     call    fw_log
@@ -53,14 +110,115 @@ video_option_rom_init:
     call    fw_log_hex_byte
     mov     si, msg_newline
     call    fw_log
+    popad
+
+    cmp     ax, 0xAA55
+    jne     .disable_bar_fail
+
+    ; Byte 2 is length in 512 B blocks (up to 255 blocks = 127.5 KiB for 0xC0000-0xDFFFF)
+    a32 movzx ecx, byte [fs:ebx + 2]
+    test    ecx, ecx
+    jz      .disable_bar_fail
+    cmp     ecx, OPTION_ROM_MAX_BLOCKS
+    ja      .disable_bar_fail
+    shl     ecx, 9
+    cmp     ecx, edx                        ; guard against malformed header past BAR aperture
+    ja      .disable_bar_fail
+
+    xor     dl, dl
+    xor     edi, edi
+.bar_chksum_loop:
+    a32 add dl, [fs:ebx + edi]
+    inc     edi
+    dec     ecx
+    jnz     .bar_chksum_loop
+
+    test    dl, dl
+    jnz     .disable_bar_fail
+
+    ; Open Shadow DRAM at 0xC0000..0xDFFFF (RW, PAM1..PAM4) on Intel host bridges
+    bt      ebp, 31
+    jnc     .copy_bar
+    mov     al, 0x33
+    call    .set_vrom_pam
+    bts     ebp, 30
+
+.copy_bar:
+    mov     ax, 0xC000
+    mov     es, ax
+    a32 movzx ecx, byte [fs:ebx + 2]
+    shl     ecx, 7                          ; dwords = (blocks * 512) / 4
+    push    esi
+    mov     esi, ebx
+    xor     di, di
+.copy_bar_loop:
+    a32 mov eax, [fs:esi]
+    mov     [es:di], eax
+    add     esi, 4
+    add     di, 4
+    jnz     .copy_bar_no_wrap
+    mov     ax, es
+    add     ax, 0x1000
+    mov     es, ax
+.copy_bar_no_wrap:
+    dec     ecx
+    jnz     .copy_bar_loop
+    pop     esi
+    mov     ax, 0xC000
+    mov     es, ax
+
+    ; Disable temporary high-MMIO Expansion ROM decode now that ROM is copied
+    mov     eax, esi
+    or      eax, 0x30
+    xor     ecx, ecx
+    call    pci_write_dword
+
+    cmp     word [es:0], 0xAA55
+    je      .invoke_vrom
+
+    ; Fallback for chipsets without Intel-style Shadow DRAM at 0xC0000
+    bt      ebp, 30
+    jnc     .fallback_c000_bar
+    btr     ebp, 30
+    xor     al, al
+    call    .set_vrom_pam
+.fallback_c000_bar:
+    mov     eax, esi
+    or      eax, 0x30
+    mov     ecx, 0x000C0001
+    call    pci_write_dword
+    cmp     word [es:0], 0xAA55
+    je      .invoke_vrom
+    jmp     .disable_bar_fail
+
+.legacy_c000_check:
+    ; Device exposes no usable Expansion ROM BAR; probe legacy ROM at 0xC000:0000
+    mov     ax, 0xC000
+    mov     es, ax
+    mov     ax, [es:0]
+
+    pushad
+    push    ax
+    mov     si, msg_dbg_video_rom_sig
+    call    fw_log
+    pop     ax
+    push    ax
+    mov     al, ah
+    call    fw_log_hex_byte
+    pop     ax
+    call    fw_log_hex_byte
+    mov     si, msg_newline
+    call    fw_log
+    popad
 
     cmp     word [es:0], 0xAA55
     jne     .no_video_rom
 
-    ; Byte 2 is length in 512 B blocks; 8-bit sum must equal 0
     movzx   ecx, byte [es:2]
     test    ecx, ecx
     jz      .no_video_rom
+    cmp     ecx, OPTION_ROM_MAX_BLOCKS
+    ja      .no_video_rom
     shl     ecx, 9
 
     xor     dl, dl
@@ -68,113 +226,26 @@ video_option_rom_init:
 .chksum_loop:
     add     dl, [es:di]
     inc     di
+    jnz     .chk_no_wrap
+    mov     ax, es
+    add     ax, 0x1000
+    mov     es, ax
+.chk_no_wrap:
     dec     ecx
     jnz     .chksum_loop
+    mov     ax, 0xC000
+    mov     es, ax
 
     test    dl, dl
     jnz     .no_video_rom
 
+.invoke_vrom:
     mov     si, msg_dbg_video_rom_call
     call    fw_log
 
-    ; Shadow Option ROM into DRAM (0xC0000..0xCFFFF) using host-bridge PAM1/PAM2
-    push    esi
-    push    ds
-    push    es
-    xor     ax, ax
-    mov     ds, ax
-    mov     bx, [ds:SCRATCH_HOST_DID]
+    ; Save shadow-state flags across Option ROM execution
+    push    ebp
 
-    ; PAM = 0x22 (write-only to DRAM): reads hit PCI ROM, writes go to DRAM
-    cmp     bx, 0x2500
-    jae     .vrom_pam_write_q35
-    mov     eax, 0x80000058
-    mov     dx, 0x0CF8
-    out     dx, eax
-    mov     dx, 0x0CFE                      ; legacy host bridge PAM1 (0x5A) / PAM2 (0x5B)
-    mov     ax, 0x2222
-    out     dx, ax
-    jmp     .vrom_copy
-.vrom_pam_write_q35:
-    mov     eax, 0x80000090
-    mov     dx, 0x0CF8
-    out     dx, eax
-    mov     dx, 0x0CFD                      ; PCIe host bridge PAM1 (0x91)
-    mov     al, 0x22
-    out     dx, al
-    inc     dx                              ; PAM2 (0x92)
-    out     dx, al
-
-.vrom_copy:
-    mov     ax, 0xC000
-    mov     ds, ax
-    mov     es, ax
-    movzx   ecx, byte [es:2]
-    shl     ecx, 8                          ; words = (blocks * 512) / 2
-    xor     si, si
-    xor     di, di
-    cld
-    rep     movsw
-
-    ; Switch PAM1..PAM2 to 0x33 (read/write DRAM)
-    cmp     bx, 0x2500
-    jae     .vrom_pam_rw_q35
-    mov     eax, 0x80000058
-    mov     dx, 0x0CF8
-    out     dx, eax
-    mov     dx, 0x0CFE
-    mov     ax, 0x3333
-    out     dx, ax
-    jmp     .vrom_chk_shadow
-.vrom_pam_rw_q35:
-    mov     eax, 0x80000090
-    mov     dx, 0x0CF8
-    out     dx, eax
-    mov     dx, 0x0CFD
-    mov     al, 0x33
-    out     dx, al
-    inc     dx
-    out     dx, al
-
-.vrom_chk_shadow:
-    pop     es
-    pop     ds
-    pop     esi
-
-    ; Close ROM BAR if shadow DRAM stays readable; otherwise re-open ROM BAR
-    ; and drop PAM override (handles setups where ROM BAR overrides PAM)
-    mov     eax, esi
-    or      eax, 0x30
-    xor     ecx, ecx
-    call    pci_write_dword
-    cmp     word [es:0], 0xAA55
-    je      .vrom_bar_done
-
-    cmp     bx, 0x2500
-    jae     .vrom_pam_off_q35
-    mov     eax, 0x80000058
-    mov     dx, 0x0CF8
-    out     dx, eax
-    mov     dx, 0x0CFE
-    xor     ax, ax
-    out     dx, ax
-    jmp     .vrom_reopen_bar
-.vrom_pam_off_q35:
-    mov     eax, 0x80000090
-    mov     dx, 0x0CF8
-    out     dx, eax
-    mov     dx, 0x0CFD
-    xor     al, al
-    out     dx, al
-    inc     dx
-    out     dx, al
-.vrom_reopen_bar:
-    mov     eax, esi
-    or      eax, 0x30
-    mov     ecx, 0x000C0001
-    call    pci_write_dword
-
-.vrom_bar_done:
     ; PCI bios spec: pass AH=bus, AL=devfn in AX
     push    ds
     xor     bx, bx
@@ -182,6 +253,12 @@ video_option_rom_init:
     mov     ah, [ds:SCRATCH_VGA_BUS]
     mov     al, [ds:SCRATCH_VGA_DEVFN]
     pop     ds
+
+    ; Option ROMs address the LFB / MMIO BARs above 1 MiB with 32-bit
+    ; offsets through DS/ES/GS and expect "big real mode" (4 GiB segment limits, base = seg<<4).
+    ; Some software emulators skip data-segment limit checks, but real CPUs raise #GP(0) forever, so
+    ; widen the cached limits of DS/ES/FS/GS before handing control to the ROM.
+    call    enable_bigreal_segments
 
     ; Far call to Option ROM entry point at 0xC000:0x0003
     push    cs
@@ -191,17 +268,32 @@ video_option_rom_init:
     retf
 
 .video_rom_ret:
+    cli
     ; Restore segments in case Option ROM modified DS/ES
     mov     ax, cs
     mov     ds, ax
     xor     ax, ax
     mov     es, ax
 
-    ; Save Option ROM INT 10h vector at INT 42h (0x0108)
-    mov     eax, [es:0x0040]
-    mov     [es:0x0108], eax
+    pop     ebp
+    ; Lock shadowed Option ROM DRAM read-only (PAM1/PAM2 = 0x11)
+    bt      ebp, 30
+    jnc     .skip_pam_lock
+    mov     al, 0x11
+    call    .set_vrom_pam
+.skip_pam_lock:
 
+    ; Save Option ROM INT 10h vector at INT 42h ONLY if Option ROM actually hooked it
+    ; (otherwise INT 42h would point back to int10h_handler and infinitely recurse!)
+    mov     eax, [es:0x0040]
+    mov     ebx, cs
+    shl     ebx, 16
+    mov     bx, int10h_handler
+    cmp     eax, ebx
+    je      .skip_int42_install
+    mov     [es:0x0108], eax
     mov     byte [es:SCRATCH_VIDEO_ROM_ACTIVE], 1
+.skip_int42_install:
 
     ; Keep bios INT 10h installed so AH=0Eh mirrors to COM1 before INT 42h
     mov     word [es:0x0040], int10h_handler
@@ -215,6 +307,11 @@ video_option_rom_init:
     clc
     ret
 
+.disable_bar_fail:
+    mov     eax, esi
+    or      eax, 0x30
+    xor     ecx, ecx
+    call    pci_write_dword
 .no_video_rom:
     pop     es
     pop     ds
@@ -222,6 +319,187 @@ video_option_rom_init:
     stc
     ret
 
-msg_dbg_video_rom_sig  db "  [Video ROM] Signature at C000:0000 = 0x", 0
+; Input: AL = PAM1/PAM2 attribute byte (e.g., 0x33 RW, 0x11 RO, 0x00 off), BP = host DID
+.set_vrom_pam:
+    push    eax
+    push    ebx
+    push    edx
+    mov     bl, al
+    ; Legacy 430/440/810/815/845/850/865/875/E7500 -> PAM1/PAM2 at 0x5A/0x5B
+    cmp     bp, 0x1237
+    je      .pam_legacy
+    cmp     bp, 0x1250
+    je      .pam_legacy
+    cmp     bp, 0x1130
+    je      .pam_legacy
+    cmp     bp, 0x1A30
+    je      .pam_legacy
+    cmp     bp, 0x2530
+    je      .pam_legacy
+    cmp     bp, 0x2540
+    je      .pam_legacy
+    cmp     bp, 0x2570
+    je      .pam_legacy
+    cmp     bp, 0x2578
+    je      .pam_legacy
+    cmp     bp, 0x7030
+    je      .pam_legacy
+    cmp     bp, 0x7100
+    je      .pam_legacy
+    cmp     bp, 0x7120
+    jb      .pam_chk_440
+    cmp     bp, 0x7124
+    jbe     .pam_legacy
+.pam_chk_440:
+    cmp     bp, 0x7180
+    jb      .pam_chk_9xx
+    cmp     bp, 0x71A2
+    jbe     .pam_legacy
+.pam_chk_9xx:
+    cmp     bp, 0x2580
+    jb      .pam_chk_core
+    cmp     bp, 0x2FFF
+    jbe     .pam_pcie
+.pam_chk_core:
+    mov     dx, bp
+    and     dx, 0xFF00
+    cmp     dx, 0x0100
+    je      .pam_core
+    cmp     dx, 0x0600
+    je      .pam_core
+    cmp     dx, 0x0C00
+    je      .pam_core
+    cmp     dx, 0x1600
+    je      .pam_core
+    cmp     dx, 0x1900
+    je      .pam_core
+    cmp     dx, 0x3E00
+    je      .pam_core
+    cmp     dx, 0x5900
+    je      .pam_core
+    cmp     dx, 0x9B00
+    je      .pam_core
+    jmp     .pam_done
+.pam_core:
+    mov     eax, 0x80000080
+    mov     dx, 0x0CF8
+    out     dx, eax
+    mov     dx, 0x0CFD                      ; Core PAM1..PAM3 (0x81..0x83)
+    mov     al, bl
+    out     dx, al
+    inc     dx
+    out     dx, al
+    inc     dx
+    out     dx, al
+    mov     eax, 0x80000084
+    mov     dx, 0x0CF8
+    out     dx, eax
+    mov     dx, 0x0CFC                      ; Core PAM4 (0x84, 0xD8000..0xDFFFF)
+    mov     al, bl
+    out     dx, al
+    jmp     .pam_done
+.pam_pcie:
+    mov     eax, 0x80000090
+    mov     dx, 0x0CF8
+    out     dx, eax
+    mov     dx, 0x0CFD                      ; PCIe host bridge PAM1..PAM3 (0x91..0x93)
+    mov     al, bl
+    out     dx, al
+    inc     dx                              ; PAM2 (0x92)
+    out     dx, al
+    inc     dx                              ; PAM3 (0x93, 0xD0000..0xD7FFF)
+    out     dx, al
+    mov     eax, 0x80000094
+    mov     dx, 0x0CF8
+    out     dx, eax
+    mov     dx, 0x0CFC                      ; PAM4 (0x94, 0xD8000..0xDFFFF)
+    mov     al, bl
+    out     dx, al
+    jmp     .pam_done
+.pam_legacy:
+    mov     eax, 0x80000058
+    mov     dx, 0x0CF8
+    out     dx, eax
+    mov     dx, 0x0CFE                      ; legacy host bridge PAM1 (0x5A) / PAM2 (0x5B)
+    mov     al, bl
+    mov     ah, bl
+    out     dx, ax
+    mov     eax, 0x8000005C
+    mov     dx, 0x0CF8
+    out     dx, eax
+    mov     dx, 0x0CFC                      ; legacy host bridge PAM3 (0x5C) / PAM4 (0x5D)
+    mov     al, bl
+    mov     ah, bl
+    out     dx, ax
+.pam_done:
+    pop     edx
+    pop     ebx
+    pop     eax
+    ret
+
+; Widen cached descriptor limits of DS, ES, FS, GS to 4 GiB ("big real mode")
+; while preserving caller selector values, GDTR, registers, and flags.
+enable_bigreal_segments:
+    pushf
+    push    eax
+    push    ebx
+    push    ds
+    push    es
+    push    gs
+
+    cli
+    sub     sp, 6
+    mov     bx, sp
+    o32 sgdt [ss:bx]
+
+    ; Selector 0x08: 4 GiB flat RW data (G=1, D/B=0, P=1, DPL=0, A=1 -> 0x93)
+    push    dword 0x008F9300
+    push    dword 0x0000FFFF
+    push    dword 0
+    push    dword 0
+
+    mov     bx, ss
+    movzx   ebx, bx
+    shl     ebx, 4
+    movzx   eax, sp
+    add     ebx, eax
+
+    push    ebx
+    push    word 15
+
+    mov     bx, sp
+    o32 lgdt [ss:bx]
+    add     sp, 6
+
+    mov     eax, cr0
+    or      al, 0x01
+    mov     cr0, eax
+    jmp     short $+2
+
+    mov     ax, 0x08
+    mov     ds, ax
+    mov     es, ax
+    mov     fs, ax
+    mov     gs, ax
+
+    mov     eax, cr0
+    and     al, 0xFE
+    mov     cr0, eax
+    jmp     FW_RAM_SEG:.br_real
+.br_real:
+    add     sp, 16
+    mov     bx, sp
+    o32 lgdt [ss:bx]
+    add     sp, 6
+
+    pop     gs
+    pop     es
+    pop     ds
+    pop     ebx
+    pop     eax
+    popf
+    ret
+
+msg_dbg_video_rom_sig  db "  [Video ROM] Signature = 0x", 0
 msg_dbg_video_rom_call db "  [Video ROM] Invoking entry point C000:0003...", 10, 0
 msg_dbg_video_rom_done db "  [Video ROM] Returned from initialization.", 10, 0

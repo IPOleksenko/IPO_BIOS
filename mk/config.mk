@@ -29,6 +29,7 @@ SRCS    := $(SRC)/entry.asm \
            $(SRC)/ahci.asm \
            $(SRC)/nvme.asm \
            $(SRC)/usb_ehci.asm \
+           $(SRC)/usb_xhci.asm \
            $(SRC)/ivt.asm \
            $(SRC)/acpi.asm \
            $(SRC)/int10.asm \

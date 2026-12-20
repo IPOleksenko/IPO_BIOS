@@ -56,6 +56,7 @@ int15h_handler:
     push    ds
     push    si
     push    di
+    push    edx
     push    ebx
 
     call    ensure_memory_detected
@@ -71,7 +72,9 @@ int15h_handler:
 
     imul    eax, ebx, 20
     mov     si, ax
-    add     si, SCRATCH_E820_TABLE
+    add     si, EBDA_E820_OFF
+    mov     ax, EBDA_RSVD_SEG
+    mov     ds, ax
 
     push    cx
     cld
@@ -85,6 +88,7 @@ int15h_handler:
     xor     ebx, ebx
 
 .e820_has_more:
+    pop     edx
     pop     di
     pop     si
     pop     ds
@@ -95,6 +99,7 @@ int15h_handler:
     jmp     .exit
 
 .e820_end_of_list:
+    pop     edx
     pop     di
     pop     si
     pop     ds
@@ -133,13 +138,13 @@ ensure_memory_detected:
     test    eax, eax
     jnz     .have_ram_size
 
-    ; CMOS 0x34/0x35: 64 KiB blocks above 16 MiB
-    mov     al, 0x34
+    ; CMOS 0x34/0x35: 64 KiB blocks above 16 MiB (mask NMI bit 7)
+    mov     al, 0xB4
     out     CMOS_INDEX_PORT, al
     in      al, CMOS_DATA_PORT
     mov     bl, al
 
-    mov     al, 0x35
+    mov     al, 0xB5
     out     CMOS_INDEX_PORT, al
     in      al, CMOS_DATA_PORT
     mov     bh, al
@@ -147,19 +152,24 @@ ensure_memory_detected:
     test    bx, bx
     jz      .try_cmos_base
 
+    cmp     bx, 0xFF00
+    jb      .cmos_ext2_ok
+    mov     eax, 0xFFFF0000                 ; clamp low32 to avoid 32-bit wrap past 4 GiB
+    jmp     .have_ram_size
+.cmos_ext2_ok:
     movzx   eax, bx
     shl     eax, 16
     add     eax, 16 * 1024 * 1024
     jmp     .have_ram_size
 
 .try_cmos_base:
-    ; Fallback: CMOS 0x30/0x31 (KiB between 1 MiB and 16 MiB)
-    mov     al, 0x30
+    ; Fallback: CMOS 0x30/0x31 (KiB between 1 MiB and 16 MiB, mask NMI bit 7)
+    mov     al, 0xB0
     out     CMOS_INDEX_PORT, al
     in      al, CMOS_DATA_PORT
     mov     bl, al
 
-    mov     al, 0x31
+    mov     al, 0xB1
     out     CMOS_INDEX_PORT, al
     in      al, CMOS_DATA_PORT
     mov     bh, al
@@ -176,13 +186,32 @@ ensure_memory_detected:
     mov     eax, 128 * 1024 * 1024          ; 128 MiB default
 
 .have_ram_size:
+    push    eax
+    mov     al, 0x0D                        ; restore NMI decode (clear CMOS index bit 7)
+    out     CMOS_INDEX_PORT, al
+    in      al, CMOS_DATA_PORT
+    pop     eax
     mov     [es:SCRATCH_TOTAL_RAM], eax
 
-    ; 1..16 MiB in KiB (15 MiB max = 0x3C00)
-    mov     word [es:SCRATCH_RAM_1_16M], 0x3C00
-
-    ; Above 16 MiB in 64 KiB blocks
+    ; 1..16 MiB in KiB (actual size above 1 MiB, clamped to 15 MiB = 0x3C00)
+    xor     edx, edx
+    cmp     eax, 1024 * 1024
+    jbe     .save_1_16m
     mov     edx, eax
+    sub     edx, 1024 * 1024
+    shr     edx, 10
+    cmp     edx, 0x3C00
+    jbe     .save_1_16m
+    mov     edx, 0x3C00
+.save_1_16m:
+    mov     [es:SCRATCH_RAM_1_16M], dx
+
+    ; Above 16 MiB in 64 KiB blocks (clamped to TOLUD 0xE0000000 so E801 matches E820)
+    mov     edx, eax
+    cmp     edx, 0xE0000000
+    jbe     .e801_tolud_ok
+    mov     edx, 0xE0000000
+.e801_tolud_ok:
     cmp     edx, 16 * 1024 * 1024
     jbe     .no_above_16m
     sub     edx, 16 * 1024 * 1024
@@ -194,22 +223,25 @@ ensure_memory_detected:
     mov     word [es:SCRATCH_RAM_ABOVE16], 0
 
 .build_e820:
-    mov     di, SCRATCH_E820_TABLE
+    push    es
+    mov     di, EBDA_RSVD_SEG
+    mov     es, di
+    mov     di, EBDA_E820_OFF
     xor     cx, cx
 
-    ; Entry 0: conventional RAM (0x00000..0x9FC00, 639 KiB)
+    ; Entry 0: conventional RAM (0x00000..0x90000, 576 KiB; matches BDA 0x0413)
     mov     dword [es:di + 0],  0x00000000
     mov     dword [es:di + 4],  0x00000000
-    mov     dword [es:di + 8],  0x0009FC00
+    mov     dword [es:di + 8],  EBDA_RSVD_BASE
     mov     dword [es:di + 12], 0x00000000
     mov     dword [es:di + 16], 1            ; usable
     add     di, 20
     inc     cx
 
-    ; Entry 1: EBDA + VRAM + ROM (0x9FC00..0x100000, 385 KiB)
-    mov     dword [es:di + 0],  0x0009FC00
+    ; Entry 1: Expanded EBDA + VRAM + ROM (0x90000..0x100000, 448 KiB)
+    mov     dword [es:di + 0],  EBDA_RSVD_BASE
     mov     dword [es:di + 4],  0x00000000
-    mov     dword [es:di + 8],  0x00060400
+    mov     dword [es:di + 8],  (0x00100000 - EBDA_RSVD_BASE)
     mov     dword [es:di + 12], 0x00000000
     mov     dword [es:di + 16], 2            ; reserved
     add     di, 20
@@ -221,14 +253,19 @@ ensure_memory_detected:
     jbe     .ram_clamped
     mov     edx, 0xE0000000
 .ram_clamped:
-    mov     dword [es:SCRATCH_ACPI_TOP], edx
-    mov     dword [es:SCRATCH_ACPI_BASE], 0
+    push    ds
+    xor     bx, bx
+    mov     ds, bx
+    mov     dword [ds:SCRATCH_ACPI_TOP], edx
+    mov     dword [ds:SCRATCH_ACPI_BASE], 0
 
     cmp     edx, 0x00400000                  ; only reserve ACPI block if >= 4 MiB
     jb      .no_acpi_window
     sub     edx, 0x00020000                  ; 128 KiB ACPI reclaim
-    mov     dword [es:SCRATCH_ACPI_BASE], edx
+    mov     dword [ds:SCRATCH_ACPI_BASE], edx
 .no_acpi_window:
+    mov     ebx, [ds:SCRATCH_ACPI_BASE]
+    pop     ds
 
     ; Entry 2: extended usable RAM (1 MiB .. usable low top)
     cmp     edx, 0x00100000
@@ -244,7 +281,6 @@ ensure_memory_detected:
 .skip_ext_usable:
 
     ; Entry 3: ACPI Reclaim (128 KiB at top of low RAM, e.g. 0x7FFE0000..0x80000000)
-    mov     ebx, [es:SCRATCH_ACPI_BASE]
     test    ebx, ebx
     jz      .skip_acpi_entry
     mov     dword [es:di + 0],  ebx
@@ -266,8 +302,11 @@ ensure_memory_detected:
     inc     cx
 
     ; Probe RAM > 4 GiB using host config interface + CMOS 0x5B..0x5D (64 KiB blocks)
-    mov     dword [es:SCRATCH_RAM_ABOVE4G_LO], 0
-    mov     dword [es:SCRATCH_RAM_ABOVE4G_HI], 0
+    push    ds
+    xor     bx, bx
+    mov     ds, bx
+    mov     dword [ds:SCRATCH_RAM_ABOVE4G_LO], 0
+    mov     dword [ds:SCRATCH_RAM_ABOVE4G_HI], 0
     push    cx
     mov     dx, 0x0510
     xor     ax, ax
@@ -309,10 +348,12 @@ ensure_memory_detected:
     shl     eax, 16
     mov     edx, ebx
     shr     edx, 16
-    mov     [es:SCRATCH_RAM_ABOVE4G_LO], eax
-    mov     [es:SCRATCH_RAM_ABOVE4G_HI], edx
+    mov     [ds:SCRATCH_RAM_ABOVE4G_LO], eax
+    mov     [ds:SCRATCH_RAM_ABOVE4G_HI], edx
 
     pop     cx
+    cmp     cx, EBDA_E820_MAX_ENTRIES
+    jae     .e820_finish_pop_ds
     mov     dword [es:di + 0],  0x00000000
     mov     dword [es:di + 4],  0x00000001   ; 4 GiB base (0x1_00000000)
     mov     dword [es:di + 8],  eax
@@ -320,14 +361,15 @@ ensure_memory_detected:
     mov     dword [es:di + 16], 1            ; usable > 4 GiB
     add     di, 20
     inc     cx
-    jmp     .e820_finish
+    jmp     .e820_finish_pop_ds
 
 .no_above4g_pop:
     pop     cx
-
-.e820_finish:
-    mov     word [es:SCRATCH_E820_COUNT], cx
-    mov     byte [es:SCRATCH_MEM_FLAG], 1
+.e820_finish_pop_ds:
+    mov     word [ds:SCRATCH_E820_COUNT], cx
+    mov     byte [ds:SCRATCH_MEM_FLAG], 1
+    pop     ds
+    pop     es
 
 .already_detected:
     pop     es

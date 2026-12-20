@@ -32,9 +32,18 @@ int10h_handler:
 
 .call_video_rom:
     int     0x42
+    push    ax
+    pushf
+    pop     ax
+    push    bp
+    mov     bp, sp
+    mov     [bp + 8], ax                    ; propagate INT 42h returned FLAGS to caller
+    pop     bp
+    pop     ax
     iret
 
 .native_int10:
+    cld
     push    ds
     push    es
     push    bp
@@ -158,6 +167,7 @@ int10h_handler:
 
     xor     bx, bx
     mov     es, bx
+    mov     byte [es:SCRATCH_FW_HDR_ACTIVE], 0
     mov     byte [es:0x0449], 0x03          ; mode 03h
     mov     word [es:0x044A], 80            ; columns
     mov     word [es:0x044C], 4096          ; page size
@@ -316,10 +326,22 @@ vga_scroll_up:
     mov     ds, ax
     mov     es, ax
 
-    ; Scroll rows 2..24 -> 1..23 to preserve row 0 header
+    ; Preserve row 0 header only while bios header is active
+    push    ds
+    xor     ax, ax
+    mov     ds, ax
+    cmp     byte [ds:SCRATCH_FW_HDR_ACTIVE], 1
+    pop     ds
+    jne     .scroll_full
     mov     di, 160
     mov     si, 320
     mov     cx, 80 * 23
+    jmp     .scroll_do
+.scroll_full:
+    xor     di, di
+    mov     si, 160
+    mov     cx, 80 * 24
+.scroll_do:
     cld
     rep     movsw
 
@@ -383,6 +405,7 @@ fw_render_header:
     ; Place initial log cursor at row 2, col 0
     xor     ax, ax
     mov     es, ax
+    mov     byte [es:SCRATCH_FW_HDR_ACTIVE], 1
     mov     dx, 0x0200
     mov     [es:0x0450], dx
     call    update_hw_cursor

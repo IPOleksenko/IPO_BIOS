@@ -8,8 +8,8 @@ $(BIOS_PAYLOAD): $(SRCS)
 	$(ASM) $(ASM_FLAGS) $(SRC)/entry.asm -o $@
 	@size=$$(stat -c %s $@); \
 	echo "[IPO_BIOS] BIOS payload generated: $@ ($$size bytes)"; \
-	if [ $$size -gt 32768 ]; then \
-		echo "ERROR: bios.bin exceeds 32 KiB payload limit ($$size bytes)!" >&2; \
+	if [ $$size -gt 57344 ]; then \
+		echo "ERROR: bios.bin exceeds 56 KiB bank slot limit ($$size bytes)!" >&2; \
 		exit 1; \
 	fi
 

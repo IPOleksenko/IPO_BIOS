@@ -1,11 +1,19 @@
-; Probe bootable disks (0x80..0x82), load MBR to 0x0000:0x7C00, and hand off execution.
+; Probe all discovered bootable disks (0x80..0xFF), load MBR to 0x0000:0x7C00, and hand off execution.
 
 BITS 16
 
 chainload_boot:
+    xor     ax, ax
+    mov     ds, ax
+    movzx   cx, byte [ds:SCRATCH_DRV_COUNT]
+    mov     ax, cs
+    mov     ds, ax
+    test    cx, cx
+    jz      .no_drives_found
     mov     dl, 0x80
 
 .drive_scan_loop:
+    push    cx
     push    dx
 
     mov     si, msg_probing
@@ -48,19 +56,20 @@ chainload_boot:
     call    fw_log
     pop     ax
     push    ax
-    call    fw_log_hex_byte                 ; low byte
-    pop     ax
     mov     al, ah
     call    fw_log_hex_byte                 ; high byte
+    pop     ax
+    call    fw_log_hex_byte                 ; low byte
     mov     si, msg_newline
     call    fw_log
 
 .try_next_drive:
     pop     dx
+    pop     cx
     inc     dl
-    cmp     dl, 0x83
-    jb      .drive_scan_loop
+    loop    .drive_scan_loop
 
+.no_drives_found:
     mov     si, msg_no_boot
     call    fw_log
 .halt:
@@ -69,6 +78,7 @@ chainload_boot:
 
 .boot_drive_found:
     pop     dx
+    pop     cx
     push    dx
     mov     si, msg_booting
     call    fw_log
@@ -87,8 +97,13 @@ chainload_boot:
     pop     dx
 
     ; MBR handoff ABI: 16-bit Real Mode, CS:IP=0000:7C00, DL=boot drive,
-    ; DS=ES=SS=0000, SP=7C00, IF=1
+    ; DS=ES=SS=0000, SP=7C00, IF=1 (zero BX/CX/SI/DI/BP for clean Option ROM INT 10h)
     xor     ax, ax
+    xor     bx, bx
+    xor     cx, cx
+    xor     si, si
+    xor     di, di
+    xor     bp, bp
     mov     ds, ax
     mov     es, ax
     mov     ss, ax

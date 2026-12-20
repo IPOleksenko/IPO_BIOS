@@ -55,9 +55,22 @@ def main():
             print(f"ERROR: Boot Firmware binary size ({len(boot_firmware_data)} bytes) is smaller than 64 KiB!", file=sys.stderr)
             sys.exit(1)
 
-        # Segment F000:0000 maps to the final 64 KiB bank of the ROM chip
+        # Segment F000:0000 maps to the final 64 KiB bank of the ROM chip.
+        # Reserve the upper 8 KiB when embedding into a Boot Firmware image.
         fw_offset = len(boot_firmware_data) - BANK_SIZE
+        init_offset = len(boot_firmware_data) - 8192
+        has_bootblock = (len(boot_firmware_data) >= BANK_SIZE and
+                         (b"IPO_BOOT_FW\x00" in boot_firmware_data[init_offset:init_offset + 32] or
+                          b"IPORST\x00\x00" in boot_firmware_data[init_offset:init_offset + 64]))
+        max_bank_fw = (BANK_SIZE - 8192) if has_bootblock else max_payload
+        if len(fw_code) > max_bank_fw:
+            print(f"ERROR: BIOS code size ({len(fw_code)} bytes) exceeds {max_bank_fw} B bank slot in '{args.boot_firmware}'!", file=sys.stderr)
+            sys.exit(1)
         boot_firmware_data[fw_offset:fw_offset + len(fw_code)] = fw_code
+        if has_bootblock:
+            rst_idx = boot_firmware_data.find(b"IPORST\x00\x00", init_offset, init_offset + 64)
+            if rst_idx != -1 and rst_idx + 24 <= len(boot_firmware_data):
+                boot_firmware_data[rst_idx + 16:rst_idx + 24] = b"\x00" * 8
         rom_data = boot_firmware_data
 
         with open(args.output_rom, "wb") as f:

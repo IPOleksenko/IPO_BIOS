@@ -50,10 +50,9 @@ bios_entry:
     call    serial_init
     call    ivt_setup
 
-    ; Populate RSDP in EBDA (0x9FC00) and ACPI tables
-    call    acpi_init_tables
-
+    ; Enumerate PCI first (enables PMBASE/bridges/BARs), then build ACPI tables
     call    pci_scan_devices
+    call    acpi_init_tables
     mov     si, msg_pci_ready
     call    fw_log
 
@@ -80,6 +79,11 @@ bios_entry:
     call    fw_log
     movzx   eax, word [es:SCRATCH_CPU_COUNT]
     call    fw_log_dec
+    cmp     byte [es:SCRATCH_X2APIC_ACTIVE], 1
+    jne     .acpi_no_x2
+    mov     si, msg_acpi_x2apic
+    call    fw_log
+.acpi_no_x2:
     mov     si, msg_acpi_tail
     call    fw_log
     cmp     byte [es:SCRATCH_VGA_FOUND], 1
@@ -100,40 +104,37 @@ bios_entry:
     mov     si, msg_kbd_ready
     call    fw_log
 
-    ; Default drives 0x80 and 0x81 to legacy ATA PIO before probing PCI storage
-    xor     ax, ax
-    mov     es, ax
-    mov     byte [es:SCRATCH_DRV_TYPE_80], DRV_TYPE_ATA_PIO
-    mov     byte [es:SCRATCH_DRV_TYPE_81], DRV_TYPE_ATA_PIO
+    ; Dynamically discover all attached drives into full INT 13h registry (0x80..0xFF)
+    call    drv_registry_init
+    call    ata_probe_legacy_drives
 
     call    ahci_init
     jc      .check_nvme_storage
-    mov     byte [es:SCRATCH_DRV_TYPE_80], DRV_TYPE_SATA_AHCI
     mov     si, msg_ahci_ready
+    call    fw_log
+    xor     ax, ax
+    mov     es, ax
+    cmp     byte [es:SCRATCH_ATAPI_FOUND], 1
+    jne     .check_nvme_storage
+    mov     si, msg_atapi_ready
     call    fw_log
 
 .check_nvme_storage:
     call    nvme_init
     jc      .check_usb_storage
-    ; Map NVMe to 0x81 if AHCI already claimed 0x80
-    xor     ax, ax
-    mov     es, ax
-    cmp     byte [es:SCRATCH_DRV_TYPE_80], DRV_TYPE_SATA_AHCI
-    je      .nvme_on_81
-    mov     byte [es:SCRATCH_DRV_TYPE_80], DRV_TYPE_NVME
-    jmp     .nvme_log
-.nvme_on_81:
-    mov     byte [es:SCRATCH_DRV_TYPE_81], DRV_TYPE_NVME
-.nvme_log:
     mov     si, msg_nvme_ready
     call    fw_log
 
 .check_usb_storage:
     call    usb_init
-    jc      .storage_init_done
-    mov     byte [es:SCRATCH_DRV_TYPE_82], DRV_TYPE_USB_BOT
-    mov      byte [es:0x0475], 3
+    jc      .check_xhci_storage
     mov     si, msg_usb_ready
+    call    fw_log
+
+.check_xhci_storage:
+    call    xhci_init
+    jc      .storage_init_done
+    mov     si, msg_xhci_ready
     call    fw_log
 
 .storage_init_done:
@@ -153,6 +154,12 @@ fw_16bit_mode:
 
     mov     si, msg_fw_16bit
     call    fw_log
+
+    ; Floating-bus check before 16-bit ATA PIO wait
+    mov     dx, ATA_PRI_STATUS
+    in      al, dx
+    cmp     al, 0xFF
+    je      .no_16bit_boot
 
     ; Read MBR sector 0 (CHS 0/0/1, LBA 0) via pure 16-bit ATA PIO
     mov     dx, ATA_PRI_DRIVE_HEAD
@@ -194,7 +201,10 @@ fw_16bit_mode:
     mov     di, MBR_OFF
     mov     cx, 256
     cld
-    rep     insw
+.ata16_read_word:
+    in      ax, dx
+    stosw
+    loop    .ata16_read_word
 
     cmp     word [es:0x7DFE], MBR_MAGIC
     jne     .no_16bit_boot
@@ -235,12 +245,16 @@ serial_init:
     push    ax
 
     ; Probe UART presence using scratch register (0x3FF)
+    push    es
+    xor     ax, ax
+    mov     es, ax
     mov     dx, COM1_PORT + 7
     mov     al, 0xA5
     out     dx, al
     in      al, dx
     cmp     al, 0xA5
     jne     .no_uart
+    mov     byte [es:SCRATCH_COM1_PRESENT], 1
 
     mov     dx, COM1_PORT + 1
     xor     al, al
@@ -263,15 +277,26 @@ serial_init:
     mov     dx, COM1_PORT + 4
     mov     al, 0x0B
     out     dx, al
+    pop     es
+    pop     ax
+    pop     dx
+    ret
 .no_uart:
+    mov     byte [es:SCRATCH_COM1_PRESENT], 0
+    pop     es
     pop     ax
     pop     dx
     ret
 
 serial_tx_char:
+    push    ds
     push    dx
     push    ax
     push    cx
+    xor     cx, cx
+    mov     ds, cx
+    cmp     byte [ds:SCRATCH_COM1_PRESENT], 1
+    jne     .tx_done
     mov     ah, al
     mov     dx, COM1_PORT + 5
     xor     cx, cx
@@ -291,6 +316,7 @@ serial_tx_char:
     pop     cx
     pop     ax
     pop     dx
+    pop     ds
     ret
 
 ; Log helpers (output with INT 10h, mirrored to COM1)
@@ -372,6 +398,7 @@ fw_log_dec:
 %include "ahci.asm"
 %include "nvme.asm"
 %include "usb_ehci.asm"
+%include "usb_xhci.asm"
 %include "ivt.asm"
 %include "acpi.asm"
 %include "int10.asm"
@@ -384,14 +411,17 @@ fw_log_dec:
 msg_fw_banner   db "[IPO_BIOS] BIOS initialized (Shadow RAM mode)", 10, 0
 msg_ivt_ready   db "[IPO_BIOS] IVT installed (INT 10h, 13h, 15h, 16h registered)", 10, 0
 msg_acpi_ready  db "[IPO_BIOS] ACPI tables installed (CPUs=", 0
+msg_acpi_x2apic db ", x2APIC", 0
 msg_acpi_tail   db ", RSDP/RSDT/MADT/FACP/DSDT)", 10, 0
 msg_vga_ready   db "[IPO_BIOS] Video Mode 03h (80x25 text) configured", 10, 0
 msg_a20_ready   db "[IPO_BIOS] Fast A20 Gate activated and verified", 10, 0
 msg_mem_ready   db "[IPO_BIOS] Memory map prepared (E820/E801 ready)", 10, 0
 msg_kbd_ready   db "[IPO_BIOS] PS/2 keyboard controller configured (Set 2 -> Set 1 translation)", 10, 0
 msg_pci_ready   db "[IPO_BIOS] PCI bus enumeration completed", 10, 0
-msg_ahci_ready  db "[IPO_BIOS] SATA AHCI controller active (Drive 0x80 linked to SATA)", 10, 0
-msg_nvme_ready  db "[IPO_BIOS] NVMe controller active (NVM Express storage drive linked)", 10, 0
-msg_usb_ready   db "[IPO_BIOS] USB Mass Storage active (Drive 0x82 linked to USB)", 10, 0
+msg_ahci_ready  db "[IPO_BIOS] SATA AHCI controller active (SATA drive(s) registered)", 10, 0
+msg_atapi_ready db "[IPO_BIOS] SATA ATAPI optical drive(s) registered", 10, 0
+msg_nvme_ready  db "[IPO_BIOS] NVMe controller active (NVM Express namespace(s) linked)", 10, 0
+msg_usb_ready   db "[IPO_BIOS] USB EHCI Mass Storage active (USB drive(s) registered)", 10, 0
+msg_xhci_ready  db "[IPO_BIOS] USB xHCI Mass Storage active (USB drive(s) registered)", 10, 0
 msg_fw_16bit    db "[IPO_BIOS] 16-bit CPU mode active. Reading MBR via 16-bit ATA PIO...", 10, 0
 msg_fw_16bit_halt db "[IPO_BIOS] No bootable 16-bit MBR found. System halted.", 10, 0

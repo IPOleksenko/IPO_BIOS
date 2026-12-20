@@ -1,127 +1,330 @@
-; USB EHCI host controller and Bulk-Only Transport (BOT) SCSI READ(10) driver
+; Multi-controller USB EHCI host controller and Bulk-Only Transport (BOT) SCSI READ(10) driver.
+; Scans ALL discovered EHCI controllers and ALL connected ports, registering every Mass Storage
+; device into INT 13h (0x80..0xFF) with per-drive state in EBDA_DRV_STATE_OFF.
 
 BITS 16
 
-; EHCI DMA structures in low conventional memory
-EHCI_QH_ADDR        equ 0x2000      ; Queue Head (64 B aligned)
-EHCI_QTD_ADDR       equ 0x2100      ; Queue Transfer Descriptor (32 B aligned)
-EHCI_CBW_ADDR       equ 0x2200      ; 31 B Command Block Wrapper
-EHCI_CSW_ADDR       equ 0x2280      ; 13 B Command Status Wrapper
-EHCI_SETUP_ADDR     equ 0x2300      ; 8 B Setup packet
+; Hardware-paced millisecond delay via PIT Channel 2 Mode 0 (1,193,182 Hz, 1193 ticks/ms).
+; Reuses acpi_delay_pit2_counts (does not disturb PIT Ch0 or enable PC speaker).
+ehci_delay_ms:
+    push    eax
+    push    ecx
+    mov     ecx, eax
+    test    ecx, ecx
+    jz      .d_done
+.d_ms_loop:
+    push    ecx
+    mov     cx, 1193                        ; ~1.000 ms at 1,193,182 Hz
+    call    acpi_delay_pit2_counts
+    pop     ecx
+    dec     ecx
+    jnz     .d_ms_loop
+.d_done:
+    pop     ecx
+    pop     eax
+    ret
 
-; Probe EHCI ports, enumerate device, and issue TEST UNIT READY; returns CF=0 on success.
+; Load EHCI BAR0 for controller index BH into ESI. Returns CF=1 if invalid.
+ehci_get_ctrl_bar:
+    push    es
+    push    bx
+    xor     ax, ax
+    mov     es, ax
+    cmp     bh, [es:SCRATCH_USB_COUNT]
+    jae     .ec_bad
+    movzx   bx, bh
+    shl     bx, 2
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    mov     esi, [es:EBDA_EHCI_BARS_OFF + bx]
+    test    esi, esi
+    jz      .ec_bad
+    pop     bx
+    pop     es
+    clc
+    ret
+.ec_bad:
+    pop     bx
+    pop     es
+    stc
+    ret
+
+; Probe ALL EHCI controllers and ALL High-Speed Mass Storage ports.
+; Returns CF=0 if at least one USB BOT drive was registered.
 usb_init:
     pushad
     push    es
 
     xor     ax, ax
     mov     es, ax
+    mov     byte [es:SCRATCH_EHCI_FOUND_DRV], 0
 
-    cmp     byte [es:SCRATCH_USB_FOUND], 1
-    jne     .usb_fail
-    cmp     byte [es:SCRATCH_USB_TYPE], 1       ; EHCI
-    je      .is_ehci
-    cmp     byte [es:SCRATCH_USB_TYPE], 2       ; xHCI
-    jne     .usb_fail
-    mov     si, msg_xhci_note
-    call    fw_log
-    jmp     .usb_fail
-
-.is_ehci:
-    mov     esi, [es:SCRATCH_USB_BAR0]
-    test    esi, esi
-    jz      .usb_fail
+    cmp     byte [es:SCRATCH_USB_COUNT], 0
+    je      .ehci_none
 
     call    enable_unreal_mode
 
+    xor     ebp, ebp                        ; total registered EHCI BOT drives
+    xor     bh, bh                          ; controller index
+.ctrl_loop:
+    cmp     bh, [es:SCRATCH_USB_COUNT]
+    jae     .ctrl_done
+    mov     dl, 1                           ; USB address 1..127 per controller (independent buses)
+
+    ; Record controller index before lookup so .next_ctrl always advances properly
+    mov     [es:SCRATCH_USB_CUR_CTRL], bh
+    call    ehci_get_ctrl_bar
+    jc      .next_ctrl
+
+    mov     [es:SCRATCH_USB_BAR0], esi
+
     ; Operational registers = BAR0 + CAPLENGTH (+0x00)
-    a32 movzx ebp, byte [fs:esi + 0x00]
-    add     ebp, esi
-    mov     [es:SCRATCH_USB_BAR0 + 4], ebp
+    a32 movzx eax, byte [fs:esi + 0x00]
+    add     eax, esi
+    mov     [es:SCRATCH_USB_OPREGS], eax
 
     ; Route ports to EHCI (CONFIGFLAG +0x40 = 1) and zero 64-bit segment (+0x10)
-    a32 mov dword [fs:ebp + 0x40], 0x00000001
-    a32 mov dword [fs:ebp + 0x10], 0x00000000
+    a32 mov dword [fs:eax + 0x40], 0x00000001
+    a32 mov dword [fs:eax + 0x10], 0x00000000
+
+    ; Start controller (USBCMD Run/Stop bit 0)
+    a32 mov ecx, [fs:eax + 0x00]
+    or      ecx, 0x00000001
+    a32 mov [fs:eax + 0x00], ecx
 
     ; N_PORTS from HCSPARAMS (+0x04 bits 3:0)
-    a32 mov eax, [fs:esi + 0x04]
-    and     eax, 0x0F
-    mov     ecx, eax
+    a32 mov ecx, [fs:esi + 0x04]
+    and     ecx, 0x0F
     test    ecx, ecx
-    jz      .usb_fail
+    jz      .next_ctrl
 
-    xor     ebx, ebx
+    xor     ebx, ebx                        ; port index 0..N_PORTS-1
 .port_scan:
+    cmp     ebx, ecx
+    jae     .next_ctrl
+    test    dl, 0x80                        ; USB addresses 1..127 per controller
+    jnz     .next_ctrl
+
     mov     edi, ebx
     shl     edi, 2
-    add     edi, ebp
+    add     edi, [es:SCRATCH_USB_OPREGS]
     add     edi, 0x44                       ; PORTSC[port]
 
     a32 mov eax, [fs:edi]
     test    al, 0x01                        ; Current Connect Status
-    jnz     .port_found
+    jz      .next_port
 
-    inc     ebx
-    cmp     ebx, ecx
-    jb      .port_scan
-
-    jmp     .usb_fail
-
-.port_found:
     ; Assert Port Reset (bit 8) while leaving W1C status bits (bits 1, 3, 5) clear
-    a32 mov eax, [fs:edi]
     and     eax, ~0x002A
     or      eax, 0x00000100
     a32 mov [fs:edi], eax
 
-    ; ~50 ms reset pulse
-    mov     edx, 0x00020000
-.wait_reset:
-    dec     edx
-    jnz     .wait_reset
+    mov     eax, 50                         ; USB 2.0 TDRST >= 50 ms
+    call    ehci_delay_ms
 
     a32 mov eax, [fs:edi]
-    and     eax, ~0x0000012A                ; clear Port Reset + W1C bits
+    and     eax, ~0x0000012A
     a32 mov [fs:edi], eax
 
-    ; ~10 ms recovery; check Port Enable (bit 2)
-    mov     edx, 0x0000FFFF
+    push    ecx
+    mov     ecx, 20
 .wait_enable:
     a32 mov eax, [fs:edi]
-    test    al, 0x04
-    jnz     .port_ready
-    dec     edx
+    test    al, 0x04                        ; Port Enabled
+    jnz     .port_ready_pop
+    mov     eax, 1
+    call    ehci_delay_ms
+    dec     ecx
     jnz     .wait_enable
+    pop     ecx
+    jmp     .next_port                      ; not High-Speed (FS/LS handed off or ignored)
 
-    ; Port did not enable (likely low/full-speed device for companion controller)
-    jmp     .usb_fail
-
-.port_ready:
-    ; Start controller (USBCMD Run/Stop bit 0)
-    a32 mov eax, [fs:ebp + 0x00]
-    or      eax, 0x00000001
-    a32 mov [fs:ebp + 0x00], eax
-
-    mov     [es:SCRATCH_USB_BAR0 + 8], edi
-
+.port_ready_pop:
+    pop     ecx
+    mov     [es:SCRATCH_USB_PORTSC], edi
     mov     byte [es:SCRATCH_USB_ADDR], 0
     mov     byte [es:SCRATCH_USB_TOGGLE_IN], 0
     mov     byte [es:SCRATCH_USB_TOGGLE_OUT], 0
     mov     byte [es:SCRATCH_USB_EP_IN], 1
     mov     byte [es:SCRATCH_USB_EP_OUT], 2
+    mov     word [es:SCRATCH_USB_MPS_IN], 512
+    mov     word [es:SCRATCH_USB_MPS_OUT], 512
+    mov     byte [es:SCRATCH_USB_CFG_VAL], 1
 
-    call    usb_set_configuration_1
+    ; Assign unique USB address DL and configure BOT interface
+    push    ecx
+    push    ebx
+    push    edx
+    mov     al, dl
+    call    usb_set_configuration_addr
+    jc      .enum_fail_pop
+
     call    usb_test_unit_ready
 
+    pop     edx
+    pop     ebx
+    pop     ecx
+
+    ; Register discovered USB Mass Storage device in INT 13h
+    push    ecx
+    push    edx
+    push    ebx
+    mov     al, DRV_TYPE_USB_BOT
+    mov     ah, bl                          ; port#
+    mov     bh, [es:SCRATCH_USB_CUR_CTRL]   ; restore controller index (EBX holds port#)
+    xor     ecx, ecx
+    call    register_drive_ex
+    pop     ebx
+    jc      .reg_usb_full
+
+    ; Save per-drive USB state into EBDA_DRV_STATE_OFF + slot * 8
+    ; [0]=addr, [1]=ep_in, [2]=ep_out, [3]=toggles(in:b0|out:b1), [4..5]=mps_in, [6..7]=mps_out
+    push    es
+    movzx   si, dl
+    sub     si, 0x80
+    shl     si, 3
+    add     si, EBDA_DRV_STATE_OFF
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    push    ds
+    xor     ax, ax
+    mov     ds, ax
+    mov     al, [ds:SCRATCH_USB_ADDR]
+    mov     [es:si + 0], al
+    mov     al, [ds:SCRATCH_USB_EP_IN]
+    mov     [es:si + 1], al
+    mov     al, [ds:SCRATCH_USB_EP_OUT]
+    mov     [es:si + 2], al
+    mov     al, [ds:SCRATCH_USB_TOGGLE_IN]
+    and     al, 1
+    mov     ah, [ds:SCRATCH_USB_TOGGLE_OUT]
+    and     ah, 1
+    shl     ah, 1
+    or      al, ah
+    mov     [es:si + 3], al
+    mov     ax, [ds:SCRATCH_USB_MPS_IN]
+    mov     [es:si + 4], ax
+    mov     ax, [ds:SCRATCH_USB_MPS_OUT]
+    mov     [es:si + 6], ax
+    pop     ds
+    pop     es
+
+    pop     edx
+    pop     ecx
+    inc     dl
+    inc     ebp
+    jmp     .next_port
+
+.reg_usb_full:
+    pop     edx
+    pop     ecx
+    jmp     .ctrl_done
+
+.enum_fail_pop:
+    pop     edx
+    pop     ebx
+    pop     ecx
+
+.next_port:
+    inc     ebx
+    jmp     .port_scan
+
+.next_ctrl:
+    mov     bh, [es:SCRATCH_USB_CUR_CTRL]
+    inc     bh
+    jmp     .ctrl_loop
+
+.ctrl_done:
+    test    ebp, ebp
+    jz      .ehci_none
+    mov     byte [es:SCRATCH_EHCI_FOUND_DRV], 1
     pop     es
     popad
     clc
     ret
 
-.usb_fail:
+.ehci_none:
     pop     es
     popad
     stc
+    ret
+
+; Load per-drive EHCI state for INT 13h slot BL (0..127) and controller BH into scratch vars.
+ehci_load_drive_state:
+    push    es
+    push    ds
+    push    si
+    push    ax
+    xor     ax, ax
+    mov     es, ax
+    call    ehci_get_ctrl_bar
+    jc      .lds_fail
+    mov     [es:SCRATCH_USB_CUR_CTRL], bh
+    mov     [es:SCRATCH_USB_BAR0], esi
+    a32 movzx eax, byte [fs:esi + 0x00]
+    add     eax, esi
+    mov     [es:SCRATCH_USB_OPREGS], eax
+
+    movzx   si, bl
+    shl     si, 3
+    add     si, EBDA_DRV_STATE_OFF
+    mov     ax, EBDA_RSVD_SEG
+    mov     ds, ax
+    mov     al, [ds:si + 0]
+    mov     [es:SCRATCH_USB_ADDR], al
+    mov     al, [ds:si + 1]
+    mov     [es:SCRATCH_USB_EP_IN], al
+    mov     al, [ds:si + 2]
+    mov     [es:SCRATCH_USB_EP_OUT], al
+    mov     al, [ds:si + 3]
+    mov     ah, al
+    and     ah, 1
+    mov     [es:SCRATCH_USB_TOGGLE_IN], ah
+    shr     al, 1
+    and     al, 1
+    mov     [es:SCRATCH_USB_TOGGLE_OUT], al
+    mov     ax, [ds:si + 4]
+    mov     [es:SCRATCH_USB_MPS_IN], ax
+    mov     ax, [ds:si + 6]
+    mov     [es:SCRATCH_USB_MPS_OUT], ax
+    pop     ax
+    pop     si
+    pop     ds
+    pop     es
+    clc
+    ret
+.lds_fail:
+    pop     ax
+    pop     si
+    pop     ds
+    pop     es
+    stc
+    ret
+
+; Save updated bulk data toggles back into EBDA_DRV_STATE_OFF for slot BL (0..127).
+ehci_save_drive_toggles:
+    push    es
+    push    ds
+    push    si
+    push    ax
+    xor     ax, ax
+    mov     ds, ax
+    mov     al, [ds:SCRATCH_USB_TOGGLE_IN]
+    and     al, 1
+    mov     ah, [ds:SCRATCH_USB_TOGGLE_OUT]
+    and     ah, 1
+    shl     ah, 1
+    or      al, ah
+    movzx   si, bl
+    shl     si, 3
+    add     si, EBDA_DRV_STATE_OFF
+    mov     dx, EBDA_RSVD_SEG
+    mov     es, dx
+    mov     [es:si + 3], al
+    pop     ax
+    pop     si
+    pop     ds
+    pop     es
     ret
 
 ; Send SCSI TEST UNIT READY (0x00) up to 5 times to clear Unit Attention
@@ -131,20 +334,18 @@ usb_test_unit_ready:
     xor     ax, ax
     mov     es, ax
 
-    mov     di, 5
+    mov     di, USB_TUR_RETRIES
 .tur_loop:
     mov     esi, EHCI_CBW_ADDR
-    a32 mov dword [fs:esi + 0x00], 0x43425355 ; 'USBC'
-    a32 mov dword [fs:esi + 0x04], 0x00000002 ; tag
-    a32 mov dword [fs:esi + 0x08], 0x00000000 ; transfer len
-    a32 mov byte [fs:esi + 0x0C], 0x00        ; flags (none)
-    a32 mov byte [fs:esi + 0x0D], 0x00        ; LUN
-    a32 mov byte [fs:esi + 0x0E], 0x06        ; CDB len
+    a32 mov dword [fs:esi + 0x00], 0x43425355
+    a32 mov dword [fs:esi + 0x04], 0x00000002
+    a32 mov dword [fs:esi + 0x08], 0
+    a32 mov byte  [fs:esi + 0x0C], 0
+    a32 mov byte  [fs:esi + 0x0D], 0
+    a32 mov byte  [fs:esi + 0x0E], 6
+    a32 mov dword [fs:esi + 0x0F], 0
+    a32 mov word  [fs:esi + 0x13], 0
 
-    a32 mov dword [fs:esi + 0x0F], 0x00000000 ; TEST UNIT READY (6 B)
-    a32 mov word  [fs:esi + 0x13], 0x0000
-
-    ; Send 31 B CBW
     mov     al, 0
     mov     cx, 31
     mov     edx, EHCI_CBW_ADDR
@@ -152,7 +353,6 @@ usb_test_unit_ready:
     call    ehci_exec_transfer
     jc      .tur_retry
 
-    ; Read 13 B CSW
     mov     al, 1
     mov     cx, 13
     mov     edx, EHCI_CSW_ADDR
@@ -160,17 +360,13 @@ usb_test_unit_ready:
     call    ehci_exec_transfer
     jc      .tur_retry
 
-    a32 mov al, byte [fs:EHCI_CSW_ADDR + 12]  ; 0 = passed
+    a32 mov al, byte [fs:EHCI_CSW_ADDR + 12]
     test    al, al
     jz      .tur_done
 
 .tur_retry:
-    ; ~10 ms retry delay
-    mov     ecx, 0x0000FFFF
-.tur_delay:
-    dec     ecx
-    jnz     .tur_delay
-
+    mov     eax, 10
+    call    ehci_delay_ms
     dec     di
     jnz     .tur_loop
 
@@ -179,9 +375,8 @@ usb_test_unit_ready:
     popad
     ret
 
-; Read sectors using SCSI READ(10) over BOT.
-; Inputs: EBX=LBA, CX=count (1..128), ES:DI=dst buffer.
-; Output: CF=0 on success, CF=1 with AH=status on error.
+; Read sectors using SCSI READ(10) over EHCI BOT.
+; Inputs: EBX=LBA, CX=count (1..128), ES:DI=dst buffer, DL=ctrl_idx, DH=drv_slot(0..127).
 usb_read_sectors:
     pushad
     push    ds
@@ -192,44 +387,61 @@ usb_read_sectors:
     mov     ax, es
     movzx   eax, ax
     shl     eax, 4
-    movzx   edx, di
-    add     eax, edx
+    movzx   esi, di
+    add     eax, esi
     mov     ebp, eax                        ; physical dst buffer
+
+    push    dx                              ; save DH=drv_slot, DL=ctrl_idx
+    push    ebx
+    mov     bh, dl
+    mov     bl, dh
+    call    ehci_load_drive_state
+    pop     ebx
+    pop     dx
+    jc      .read_bad_ctrl
 
     xor     ax, ax
     mov     es, ax
 
-    push    word 3                          ; retry limit
+.chunk_loop:
+    test    cx, cx
+    jz      .all_chunks_done
+    mov     ax, cx
+    cmp     ax, 8                           ; max 8 sectors (4 KiB) per qTD transfer (avoids 16-bit cx overflow & missing page2..4)
+    jbe     .chunk_ok
+    mov     ax, 8
+.chunk_ok:
+    sub     cx, ax
+    push    cx                              ; [sp+12] = remaining sectors
+    push    ebp                             ; [sp+8]  = cur phys dst
+    push    ebx                             ; [sp+4]  = cur LBA
+    push    dx                              ; [sp+2]  = DH=slot, DL=ctrl
+    mov     cx, ax
+    push    word USB_READ_RETRIES           ; [sp]    = retry limit
 .retry_read_loop:
     mov     esi, EHCI_CBW_ADDR
 
-    ; 31 B CBW
-    a32 mov dword [fs:esi + 0x00], 0x43425355 ; 'USBC'
+    a32 mov dword [fs:esi + 0x00], 0x43425355
     a32 mov dword [fs:esi + 0x04], 0x00000001
     movzx   eax, cx
-    shl     eax, 9                          ; sectors * 512 B
+    shl     eax, 9
     a32 mov [fs:esi + 0x08], eax
-    a32 mov byte [fs:esi + 0x0C], 0x80      ; Data-In
-    a32 mov byte [fs:esi + 0x0D], 0x00
-    a32 mov byte [fs:esi + 0x0E], 10        ; SCSI READ(10) len
+    a32 mov byte [fs:esi + 0x0C], 0x80
+    a32 mov byte [fs:esi + 0x0D], 0
+    a32 mov byte [fs:esi + 0x0E], 10
+    a32 mov byte [fs:esi + 0x0F], 0x28
+    a32 mov byte [fs:esi + 0x10], 0
 
-    a32 mov byte [fs:esi + 0x0F], 0x28      ; READ(10)
-    a32 mov byte [fs:esi + 0x10], 0x00
-
-    ; Big-endian 32-bit LBA
     bswap   ebx
     a32 mov [fs:esi + 0x11], ebx
     bswap   ebx
 
-    a32 mov byte [fs:esi + 0x15], 0x00
-
-    ; Big-endian 16-bit sector count
+    a32 mov byte [fs:esi + 0x15], 0
     mov     al, ch
     mov     ah, cl
     a32 mov [fs:esi + 0x16], ax
-    a32 mov byte [fs:esi + 0x18], 0x00
+    a32 mov byte [fs:esi + 0x18], 0
 
-    ; BOT CBW (OUT) -> Data (IN) -> CSW (IN)
     mov     al, 0
     push    cx
     mov     cx, 31
@@ -259,16 +471,27 @@ usb_read_sectors:
     pop     cx
     jc      .read_failed_try
 
-    a32 mov al, byte [fs:EHCI_CSW_ADDR + 12]  ; 0 = passed
+    a32 mov eax, [fs:EHCI_CSW_ADDR + 0]
+    cmp     eax, 0x53425355
+    jne     .read_failed_try
+    a32 mov eax, [fs:EHCI_CSW_ADDR + 4]
+    cmp     eax, 0x00000001
+    jne     .read_failed_try
+    a32 mov al, byte [fs:EHCI_CSW_ADDR + 12]
     test    al, al
     jz      .read_success
 
 .read_failed_try:
-    mov     bp, sp
-    dec     word [bp]
+    mov     si, sp
+    dec     word [ss:si]
     jnz     .retry_read_loop
 
     add     sp, 2
+    pop     dx
+    add     sp, 10
+    mov     bl, dh
+    call    ehci_save_drive_toggles
+.read_bad_ctrl:
     pop     es
     pop     ds
     popad
@@ -278,6 +501,20 @@ usb_read_sectors:
 
 .read_success:
     add     sp, 2
+    pop     dx
+    pop     ebx
+    pop     ebp
+    pop     ax                              ; remaining sectors
+    movzx   esi, cx
+    add     ebx, esi
+    shl     esi, 9
+    add     ebp, esi
+    mov     cx, ax
+    jmp     .chunk_loop
+
+.all_chunks_done:
+    mov     bl, dh
+    call    ehci_save_drive_toggles
     pop     es
     pop     ds
     popad
@@ -296,10 +533,9 @@ ehci_exec_transfer:
     mov     bh, al
 
     mov     esi, EHCI_QTD_ADDR
-    a32 mov dword [fs:esi + 0x00], 0x00000001 ; next qTD = terminate
-    a32 mov dword [fs:esi + 0x04], 0x00000001 ; alt qTD = terminate
+    a32 mov dword [fs:esi + 0x00], 0x00000001
+    a32 mov dword [fs:esi + 0x04], 0x00000001
 
-    ; Token: Active(0x80) | PID[9:8] | Cerr=3[11:10] | IOC(bit 15) | TotalBytes[30:16]
     movzx   eax, al
     shl     eax, 8
     or      eax, 0x00008C80
@@ -307,7 +543,6 @@ ehci_exec_transfer:
     shl     edi, 16
     or      eax, edi
 
-    ; Data toggle (bit 31): EP0 SETUP=DATA0, DATA/STATUS=DATA1; bulk uses saved toggle
     test    bl, bl
     jnz     .toggle_bulk
     cmp     bh, 2
@@ -328,7 +563,6 @@ ehci_exec_transfer:
 .toggle_ready:
     a32 mov [fs:esi + 0x08], eax
 
-    ; Page 0 and next 4 KiB page 1 for page-crossing transfers
     a32 mov [fs:esi + 0x0C], edx
     mov     eax, edx
     add     eax, 0x1000
@@ -339,56 +573,66 @@ ehci_exec_transfer:
     a32 mov dword [fs:esi + 0x1C], 0
 
     mov     esi, EHCI_QH_ADDR
-    a32 mov dword [fs:esi + 0x00], (EHCI_QH_ADDR | 0x02) ; self-loop, type=QH
+    a32 mov dword [fs:esi + 0x00], (EHCI_QH_ADDR | 0x02)
 
-    ; Endpoint capabilities: DevAddr | EpNum | EPS=HS(2) | DTC=1 | H=1 | MaxPacket
     movzx   eax, bl
     shl     eax, 8
     or      al, [es:SCRATCH_USB_ADDR]
     test    bl, bl
     jnz     .bulk_char
-    or      eax, 0x0040E000                 ; EP0 MaxPacket=64
+    or      eax, 0x0040E000
     jmp     .store_ep_char
 .bulk_char:
-    or      eax, 0x0200E000                 ; Bulk MaxPacket=512
+    movzx   edx, word [es:SCRATCH_USB_MPS_OUT]
+    cmp     bh, 1
+    jne     .bulk_mps_ok
+    movzx   edx, word [es:SCRATCH_USB_MPS_IN]
+.bulk_mps_ok:
+    shl     edx, 16
+    or      eax, edx
+    or      eax, 0x0000E000
 .store_ep_char:
     a32 mov [fs:esi + 0x04], eax
 
-    a32 mov dword [fs:esi + 0x08], 0x40000000 ; Mult=1
+    a32 mov dword [fs:esi + 0x08], 0x40000000
     a32 mov dword [fs:esi + 0x0C], 0
     a32 mov dword [fs:esi + 0x10], EHCI_QTD_ADDR
     a32 mov dword [fs:esi + 0x14], 0x00000001
     a32 mov dword [fs:esi + 0x18], 0
 
-    mov     ebp, [es:SCRATCH_USB_BAR0 + 4]
-    a32 mov dword [fs:ebp + 0x18], EHCI_QH_ADDR ; ASYNCLISTADDR
+    mov     ebp, [es:SCRATCH_USB_OPREGS]
+    a32 mov dword [fs:ebp + 0x18], EHCI_QH_ADDR
 
     a32 mov eax, [fs:ebp + 0x00]
-    or      eax, 0x00000020                 ; Async Schedule Enable (ASE)
+    or      eax, 0x00000020
     a32 mov [fs:ebp + 0x00], eax
 
     mov     ecx, 0x000FFFFF
 .poll_qtd:
     mov     esi, EHCI_QTD_ADDR
     a32 mov eax, [fs:esi + 0x08]
-    test    al, 0x80                        ; Active
+    test    al, 0x80
     jz      .qtd_done
     dec     ecx
     jnz     .poll_qtd
-
     jmp     .qtd_err
 
 .qtd_done:
-    ; Halted=0x40, DataBuf=0x20, Babble=0x10, XactErr=0x08
     test    al, 0x78
     jnz     .qtd_err
 
-    ; Clear ASE
     a32 mov eax, [fs:ebp + 0x00]
     and     eax, ~0x00000020
     a32 mov [fs:ebp + 0x00], eax
+    mov     ecx, 0x00010000
+.wait_ass_clr:
+    a32 mov eax, [fs:ebp + 0x04]
+    test    eax, 0x00008000
+    jz      .ass_clr_ok
+    dec     ecx
+    jnz     .wait_ass_clr
+.ass_clr_ok:
 
-    ; Save updated bulk data toggle from QH overlay token bit 31
     test    bl, bl
     jz      .skip_toggle_save
     mov     esi, EHCI_QH_ADDR
@@ -410,118 +654,223 @@ ehci_exec_transfer:
     a32 mov eax, [fs:ebp + 0x00]
     and     eax, ~0x00000020
     a32 mov [fs:ebp + 0x00], eax
-
+    mov     ecx, 0x00010000
+.wait_ass_err:
+    a32 mov eax, [fs:ebp + 0x04]
+    test    eax, 0x00008000
+    jz      .ass_err_ok
+    dec     ecx
+    jnz     .wait_ass_err
+.ass_err_ok:
     pop     es
     popad
     stc
     ret
 
-; Assign address 1, parse Bulk IN/OUT endpoints from config descriptor, and set config 1.
-usb_set_configuration_1:
+; Assign USB address AL (1..127), parse BOT interface (08h/06h/50h) & endpoints, SET_CONFIGURATION.
+usb_set_configuration_addr:
     pushad
     push    es
-    xor     ax, ax
-    mov     es, ax
+    xor     dx, dx
+    mov     es, dx
+    push    ax                              ; save new USB address in [sp]
 
-    ; SET_ADDRESS(1) on addr 0 / EP0
     mov     esi, EHCI_SETUP_ADDR
-    a32 mov dword [fs:esi + 0x00], 0x00010500
-    a32 mov dword [fs:esi + 0x04], 0x00000000
-
-    mov     al, 2                           ; SETUP
-    mov     cx, 8
-    mov     edx, EHCI_SETUP_ADDR
-    xor     bl, bl
-    call    ehci_exec_transfer
-    jc      .set_config_only
-
-    mov     al, 1                           ; Status IN
-    xor     cx, cx
-    mov     edx, EHCI_SETUP_ADDR
-    xor     bl, bl
-    call    ehci_exec_transfer
-    jc      .set_config_only
-
-    ; ~2 ms SetAddress recovery
-    mov     ecx, 0x00004000
-.addr_delay:
-    dec     ecx
-    jnz     .addr_delay
-    mov     byte [es:SCRATCH_USB_ADDR], 1
-
-    ; GET_DESCRIPTOR(Configuration, 32 B) to discover bulk endpoints
-    a32 mov dword [fs:esi + 0x00], 0x02000680
-    a32 mov dword [fs:esi + 0x04], 0x00200000
+    a32 mov dword [fs:esi + 0x00], 0x00000500
+    movzx   eax, al
+    shl     eax, 16
+    a32 or  [fs:esi + 0x00], eax            ; wValue = new_addr
+    a32 mov dword [fs:esi + 0x04], 0
 
     mov     al, 2
     mov     cx, 8
     mov     edx, EHCI_SETUP_ADDR
     xor     bl, bl
     call    ehci_exec_transfer
-    jc      .set_config_only
+    jc      .set_addr_fail_pop
 
     mov     al, 1
-    mov     cx, 32
+    xor     cx, cx
+    mov     edx, EHCI_SETUP_ADDR
+    xor     bl, bl
+    call    ehci_exec_transfer
+    jc      .set_addr_fail_pop
+
+    mov     eax, 4
+    call    ehci_delay_ms
+    pop     ax
+    mov     [es:SCRATCH_USB_ADDR], al
+
+    ; GET_DESCRIPTOR(Configuration, 9 B)
+    a32 mov dword [fs:esi + 0x00], 0x02000680
+    a32 mov dword [fs:esi + 0x04], 0x00090000
+    mov     al, 2
+    mov     cx, 8
+    mov     edx, EHCI_SETUP_ADDR
+    xor     bl, bl
+    call    ehci_exec_transfer
+    jc      .set_addr_fail
+    mov     al, 1
+    mov     cx, 9
     mov     edx, EHCI_CSW_ADDR
     xor     bl, bl
     call    ehci_exec_transfer
-    jc      .set_config_only
-
+    jc      .set_addr_fail
     mov     al, 0
     xor     cx, cx
     mov     edx, EHCI_CSW_ADDR
     xor     bl, bl
     call    ehci_exec_transfer
+    jc      .set_addr_fail
 
-    ; Walk descriptor bytes for Bulk Endpoint descriptors (type=0x05, attr&3=0x02)
-    mov     edi, EHCI_CSW_ADDR
-    mov     cx, 26
-.parse_desc:
-    a32 mov al, [fs:edi + 1]                ; bDescriptorType
-    cmp     al, 0x05
-    jne     .next_desc_byte
-    a32 mov al, [fs:edi + 3]                ; bmAttributes
-    and     al, 0x03
-    cmp     al, 0x02
-    jne     .next_desc_byte
-    a32 mov al, [fs:edi + 2]                ; bEndpointAddress
-    mov     ah, al
-    and     ah, 0x0F
-    jz      .next_desc_byte
-    test    al, 0x80                        ; bit 7: 1=IN, 0=OUT
-    jz      .found_ep_out
-    mov     [es:SCRATCH_USB_EP_IN], ah
-    jmp     .next_desc_byte
-.found_ep_out:
-    mov     [es:SCRATCH_USB_EP_OUT], ah
-.next_desc_byte:
-    inc     edi
-    loop    .parse_desc
-
-.set_config_only:
-    ; SET_CONFIGURATION(1)
-    mov     esi, EHCI_SETUP_ADDR
-    a32 mov dword [fs:esi + 0x00], 0x00010900
-    a32 mov dword [fs:esi + 0x04], 0x00000000
-
+    a32 mov bp, word [fs:EHCI_CSW_ADDR + 2]
+    cmp     bp, 9
+    jb      .set_addr_fail
+    cmp     bp, EHCI_DESC_BUF_SIZE
+    jbe     .desc_len_ok
+    mov     bp, EHCI_DESC_BUF_SIZE
+.desc_len_ok:
+    a32 mov dword [fs:esi + 0x00], 0x02000680
+    movzx   eax, bp
+    shl     eax, 16
+    a32 mov [fs:esi + 0x04], eax
     mov     al, 2
     mov     cx, 8
     mov     edx, EHCI_SETUP_ADDR
     xor     bl, bl
     call    ehci_exec_transfer
+    jc      .set_addr_fail
+    mov     al, 1
+    mov     cx, bp
+    mov     edx, EHCI_CSW_ADDR
+    xor     bl, bl
+    call    ehci_exec_transfer
+    jc      .set_addr_fail
+    mov     al, 0
+    xor     cx, cx
+    mov     edx, EHCI_CSW_ADDR
+    xor     bl, bl
+    call    ehci_exec_transfer
+    jc      .set_addr_fail
 
+    ; Require genuine BOT interface (08h/06h/50h) — skip mice/keyboards/hubs!
+    xor     edx, edx
+    xor     bh, bh                          ; bit0: in_bot_if, bit1: found_bot_ep
+.parse_desc:
+    cmp     dx, bp
+    jae     .chk_bot_found
+    mov     edi, EHCI_CSW_ADDR
+    add     edi, edx
+    a32 movzx ecx, byte [fs:edi + 0]
+    cmp     cl, 2
+    jb      .chk_bot_found
+    mov     eax, edx
+    add     eax, ecx
+    cmp     ax, bp
+    ja      .chk_bot_found
+    a32 mov al, [fs:edi + 1]
+    cmp     al, USB_DESC_TYPE_CFG
+    jne     .chk_if_desc
+    cmp     cl, 6
+    jb      .next_desc
+    a32 mov al, [fs:edi + 5]
+    test    al, al
+    jz      .next_desc
+    mov     [es:SCRATCH_USB_CFG_VAL], al
+    jmp     .next_desc
+.chk_if_desc:
+    cmp     al, USB_DESC_TYPE_IF
+    jne     .chk_ep_desc
+    cmp     cl, 9
+    jb      .next_desc
+    mov     al, bh
+    and     al, 0x06
+    cmp     al, 0x06
+    je      .chk_bot_found                  ; already found a complete BOT interface
+    xor     bh, bh                          ; reset IN/OUT flags across interfaces
+    a32 mov al, [fs:edi + 5]
+    cmp     al, 0x08
+    jne     .next_desc
+    a32 mov al, [fs:edi + 6]
+    cmp     al, 0x06
+    jne     .next_desc
+    a32 mov al, [fs:edi + 7]
+    cmp     al, 0x50
+    jne     .next_desc
+    or      bh, 0x01
+    jmp     .next_desc
+.chk_ep_desc:
+    cmp     cl, 7
+    jb      .next_desc
+    cmp     al, USB_DESC_TYPE_EP
+    jne     .next_desc
+    test    bh, 0x01
+    jz      .next_desc
+    a32 mov al, [fs:edi + 3]
+    and     al, 0x03
+    cmp     al, USB_EP_TYPE_BULK
+    jne     .next_desc
+    a32 mov al, [fs:edi + 2]
+    mov     ah, al
+    and     ah, 0x0F
+    jz      .next_desc
+    a32 mov si, word [fs:edi + 4]
+    and     si, 0x07FF
+    test    si, si
+    jnz     .ep_mps_ok
+    mov     si, 512
+.ep_mps_ok:
+    test    al, 0x80
+    jz      .found_ep_out
+    mov     [es:SCRATCH_USB_EP_IN], ah
+    mov     [es:SCRATCH_USB_MPS_IN], si
+    or      bh, 0x02
+    jmp     .next_desc
+.found_ep_out:
+    mov     [es:SCRATCH_USB_EP_OUT], ah
+    mov     [es:SCRATCH_USB_MPS_OUT], si
+    or      bh, 0x04
+.next_desc:
+    add     dx, cx
+    jmp     .parse_desc
+
+.chk_bot_found:
+    ; Accept only devices exposing BOTH Bulk IN and Bulk OUT on a BOT (08/06/50) interface
+    and     bh, 0x06
+    cmp     bh, 0x06
+    jne     .set_addr_fail
+
+.set_config_only:
+    mov     esi, EHCI_SETUP_ADDR
+    a32 mov dword [fs:esi + 0x00], 0x00000900
+    movzx   eax, byte [es:SCRATCH_USB_CFG_VAL]
+    shl     eax, 16
+    a32 or  [fs:esi + 0x00], eax
+    a32 mov dword [fs:esi + 0x04], 0
+    mov     al, 2
+    mov     cx, 8
+    mov     edx, EHCI_SETUP_ADDR
+    xor     bl, bl
+    call    ehci_exec_transfer
+    jc      .set_addr_fail
     mov     al, 1
     xor     cx, cx
     mov     edx, EHCI_SETUP_ADDR
     xor     bl, bl
     call    ehci_exec_transfer
+    jc      .set_addr_fail
 
-    ; Reset bulk toggles to DATA0 after SET_CONFIGURATION
     mov     byte [es:SCRATCH_USB_TOGGLE_IN], 0
     mov     byte [es:SCRATCH_USB_TOGGLE_OUT], 0
-
     pop     es
     popad
+    clc
     ret
 
-msg_xhci_note db "  [USB] xHCI controller detected; EHCI driver skipped.", 10, 0
+.set_addr_fail_pop:
+    add     sp, 2
+.set_addr_fail:
+    pop     es
+    popad
+    stc
+    ret

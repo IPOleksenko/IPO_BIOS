@@ -6,6 +6,14 @@ ps2_controller_init:
     push    ax
     push    bx
     push    cx
+    push    es
+
+    xor     ax, ax
+    mov     es, ax
+    in      al, 0x64
+    cmp     al, 0xFF
+    je      .no_ps2
+    mov     byte [es:SCRATCH_PS2_PRESENT], 1
 
     ; Flush stale output bytes
     mov     cx, 1000
@@ -53,10 +61,14 @@ ps2_controller_init:
     loop    .drain2
 
 .done:
+    pop     es
     pop     cx
     pop     bx
     pop     ax
     ret
+.no_ps2:
+    mov     byte [es:SCRATCH_PS2_PRESENT], 0
+    jmp     .done
 
 ; Wait for controller input buffer empty (port 0x64 bit 1 == 0)
 ps2_wait_write:
@@ -195,11 +207,15 @@ int16h_handler:
     xor     bx, bx
     mov     ds, bx
 .wait_key:
+    cli
     mov     si, [ds:0x041A]
     cmp     si, [ds:0x041C]
-    jne     .consume_key
+    jne     .consume_key_sti
+    sti
     hlt
     jmp     .wait_key
+.consume_key_sti:
+    sti
 
 .consume_key:
     mov     ax, [ds:0x0400 + si]

@@ -31,6 +31,7 @@ ps2_controller_init:
     out     0x64, al
 
     call    ps2_wait_read
+    jc      .done
     in      al, 0x60
 
     ; Enable translation (bit 6), keyboard IRQ 1 (bit 0), and keyboard clock (bit 4=0)
@@ -83,7 +84,7 @@ ps2_wait_write:
     pop     cx
     ret
 
-; Wait for controller output buffer full (port 0x64 bit 0 == 1)
+; Wait for controller output buffer full (port 0x64 bit 0 == 1). CF=1 on timeout.
 ps2_wait_read:
     push    cx
     mov     cx, 10000
@@ -92,15 +93,20 @@ ps2_wait_read:
     test    al, 0x01
     jnz     .r_done
     loop    .wait_r
+    pop     cx
+    stc
+    ret
 .r_done:
     pop     cx
+    clc
     ret
 
-; IRQ 1 (INT 09h): read Set 1 scancode, push into BDA ring buffer, send EOI
+; IRQ 1 (INT 09h): read Set 1 scancode, track E0/E1 & modifiers, push into BDA ring, EOI
 int09h_keyboard_handler:
     push    ds
     push    ax
     push    bx
+    push    dx
     push    si
 
     xor     ax, ax
@@ -108,8 +114,46 @@ int09h_keyboard_handler:
 
     in      al, 0x60
 
+    ; BDA 0x0496: b1=E0 pending, b3:b2=E1 skip counter (0..2), b4=R-Ctrl down, b5=R-Alt down
+    mov     dl, [ds:0x0496]
+    mov     ah, dl
+    and     ah, 0x0C
+    jz      .chk_prefix
+    sub     dl, 0x04                        ; drop trailing byte of Pause/Break (0xE1 xx xx)
+    mov     [ds:0x0496], dl
+    jmp     .kbd_eoi
+
+.chk_prefix:
+    cmp     al, 0xE1
+    jne     .chk_e0
+    or      dl, 0x08                        ; skip next 2 bytes of E1 sequence
+    mov     [ds:0x0496], dl
+    jmp     .kbd_eoi
+.chk_e0:
     cmp     al, 0xE0
-    je      .kbd_eoi
+    jne     .have_byte
+    or      dl, 0x02
+    mov     [ds:0x0496], dl
+    jmp     .kbd_eoi
+
+.have_byte:
+    mov     dh, dl
+    and     dh, 0x02                        ; DH != 0 if preceded by 0xE0
+    and     dl, ~0x02
+    mov     [ds:0x0496], dl
+
+    ; Ctrl (0x1D make / 0x9D break; E0 = R-Ctrl, else L-Ctrl)
+    cmp     al, 0x1D
+    je      .ctrl_make
+    cmp     al, 0x9D
+    je      .ctrl_brk
+    ; Alt (0x38 make / 0xB8 break; E0 = R-Alt, else L-Alt)
+    cmp     al, 0x38
+    je      .alt_make
+    cmp     al, 0xB8
+    je      .alt_brk
+    test    dh, dh
+    jnz     .chk_break                      ; skip fake shifts / locks on E0 prefix
 
     cmp     al, 0x2A
     jne     .chk_rshift_make
@@ -127,8 +171,86 @@ int09h_keyboard_handler:
     jmp     .kbd_eoi
 .chk_rshift_brk:
     cmp     al, 0xB6
-    jne     .chk_break
+    jne     .chk_locks
     and     byte [ds:0x0417], ~0x01
+    jmp     .kbd_eoi
+
+.ctrl_make:
+    test    dh, dh
+    jnz     .rctrl_make
+    or      byte [ds:0x0418], 0x01
+    jmp     .sync_ctrl
+.rctrl_make:
+    or      byte [ds:0x0496], 0x10
+    jmp     .sync_ctrl
+.ctrl_brk:
+    test    dh, dh
+    jnz     .rctrl_brk
+    and     byte [ds:0x0418], ~0x01
+    jmp     .sync_ctrl
+.rctrl_brk:
+    and     byte [ds:0x0496], ~0x10
+.sync_ctrl:
+    and     byte [ds:0x0417], ~0x04
+    test    byte [ds:0x0418], 0x01
+    jnz     .set_ctrl_bit
+    test    byte [ds:0x0496], 0x10
+    jz      .kbd_eoi
+.set_ctrl_bit:
+    or      byte [ds:0x0417], 0x04
+    jmp     .kbd_eoi
+
+.alt_make:
+    test    dh, dh
+    jnz     .ralt_make
+    or      byte [ds:0x0418], 0x02
+    jmp     .sync_alt
+.ralt_make:
+    or      byte [ds:0x0496], 0x20
+    jmp     .sync_alt
+.alt_brk:
+    test    dh, dh
+    jnz     .ralt_brk
+    and     byte [ds:0x0418], ~0x02
+    jmp     .sync_alt
+.ralt_brk:
+    and     byte [ds:0x0496], ~0x20
+.sync_alt:
+    and     byte [ds:0x0417], ~0x08
+    test    byte [ds:0x0418], 0x02
+    jnz     .set_alt_bit
+    test    byte [ds:0x0496], 0x20
+    jz      .kbd_eoi
+.set_alt_bit:
+    or      byte [ds:0x0417], 0x08
+    jmp     .kbd_eoi
+
+.chk_locks:
+    mov     bl, 0x40                        ; Caps Lock
+    cmp     al, 0x3A
+    je      .lock_make
+    cmp     al, 0xBA
+    je      .lock_brk
+    mov     bl, 0x20                        ; Num Lock
+    cmp     al, 0x45
+    je      .lock_make
+    cmp     al, 0xC5
+    je      .lock_brk
+    mov     bl, 0x10                        ; Scroll Lock
+    cmp     al, 0x46
+    je      .lock_make
+    cmp     al, 0xC6
+    je      .lock_brk
+    jmp     .chk_break
+.lock_make:
+    test    byte [ds:0x0418], bl
+    jnz     .kbd_eoi                        ; ignore typematic repeat
+    or      byte [ds:0x0418], bl
+    xor     byte [ds:0x0417], bl
+    jmp     .kbd_eoi
+.lock_brk:
+    not     bl
+    and     byte [ds:0x0418], bl
     jmp     .kbd_eoi
 
 .chk_break:
@@ -136,6 +258,8 @@ int09h_keyboard_handler:
     jnz     .kbd_eoi
 
     mov     ah, al
+    test    dh, dh
+    jnz     .non_ascii                      ; E0 keys carry 0 ASCII + scancode
     cmp     al, 0x39
     ja      .non_ascii
     movzx   bx, al
@@ -168,6 +292,7 @@ int09h_keyboard_handler:
     out     0x20, al
 
     pop     si
+    pop     dx
     pop     bx
     pop     ax
     pop     ds

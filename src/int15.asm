@@ -21,8 +21,14 @@ int15h_handler:
 ; AX=2401h: enable A20
 .fn_enable_a20:
     call    a20_enable
+    test    ax, ax
+    jz      .a20_fail
     xor     ah, ah
     clc
+    jmp     .exit
+.a20_fail:
+    mov     ah, 0x86
+    stc
     jmp     .exit
 
 ; AX=E801h: AX=CX = KiB in 1..16 MiB (max 15 MiB = 0x3C00), BX=DX = 64 KiB blocks above 16 MiB
@@ -49,6 +55,7 @@ int15h_handler:
     cmp     ecx, 20
     jae     .e820_param_ok
 .e820_fail:
+    mov     ah, 0x86
     stc
     jmp     .exit
 
@@ -103,6 +110,7 @@ int15h_handler:
     pop     di
     pop     si
     pop     ds
+    mov     ah, 0x86
     stc
     jmp     .exit
 
@@ -151,6 +159,8 @@ ensure_memory_detected:
 
     test    bx, bx
     jz      .try_cmos_base
+    cmp     bx, 0xFFFF                      ; reject dead/floating CMOS
+    je      .try_cmos_base
 
     cmp     bx, 0xFF00
     jb      .cmos_ext2_ok
@@ -176,6 +186,8 @@ ensure_memory_detected:
 
     test    bx, bx
     jz      .default_ram
+    cmp     bx, 0xFFFF
+    je      .default_ram
 
     movzx   eax, bx
     shl     eax, 10
@@ -325,19 +337,22 @@ ensure_memory_detected:
     cmp     al, 'U'
     jne     .no_above4g_pop
 
-    mov     al, 0x5D
+    mov     al, 0xDD                        ; CMOS 0x5D | NMI mask bit 7
     out     CMOS_INDEX_PORT, al
     in      al, CMOS_DATA_PORT
     movzx   ebx, al
     shl     ebx, 16
-    mov     al, 0x5C
+    mov     al, 0xDC                        ; CMOS 0x5C | NMI mask bit 7
     out     CMOS_INDEX_PORT, al
     in      al, CMOS_DATA_PORT
     mov     bh, al
-    mov     al, 0x5B
+    mov     al, 0xDB                        ; CMOS 0x5B | NMI mask bit 7
     out     CMOS_INDEX_PORT, al
     in      al, CMOS_DATA_PORT
     mov     bl, al
+    mov     al, 0x0D                        ; restore NMI decode (clear bit 7)
+    out     CMOS_INDEX_PORT, al
+    in      al, CMOS_DATA_PORT
     test    ebx, ebx
     jz      .no_above4g_pop
     cmp     ebx, 0x00FFFFFF

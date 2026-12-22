@@ -53,13 +53,98 @@ pci_scan_devices:
     mov     byte [es:SCRATCH_XHCI_FOUND], 0
     mov     byte [es:SCRATCH_XHCI_COUNT], 0
     mov     byte [es:SCRATCH_XHCI_CUR_CTRL], 0xFF
+    mov     byte [es:SCRATCH_UHCI_FOUND], 0
+    mov     byte [es:SCRATCH_UHCI_COUNT], 0
+    mov     byte [es:SCRATCH_UHCI_FOUND_DRV], 0
+    mov     byte [es:SCRATCH_OHCI_FOUND], 0
+    mov     byte [es:SCRATCH_OHCI_COUNT], 0
+    mov     byte [es:SCRATCH_OHCI_FOUND_DRV], 0
     mov     byte [es:SCRATCH_VIDEO_ROM_ACTIVE], 0
+    mov     byte [es:SCRATCH_VGA_SUBCLASS], 0xFF
+    mov     byte [es:SCRATCH_INTEL_PIRQ], 0
+    mov     byte [es:SCRATCH_PCI_IRQ_SWIZZLE], 0
     mov     word [es:SCRATCH_PCI_IO_NEXT], 0x8000
     mov     dword [es:SCRATCH_PCI_MMIO_NEXT], 0xF0000000
     mov     word [es:SCRATCH_PCI_NEXT_BUS], 1
+    push    di
+    mov     di, SCRATCH_PCI_BUS_VISITED
+    xor     eax, eax
+    mov     cx, 8
+    cld
+    rep     stosd
+    pop     di
+
+    ; Pre-probe all host root buses 1..255 into EBDA_PCI_ROOT_MAP_OFF before recursing
+    ; so P2P secondary bus assignments never collide with another unvisited root bus.
+    push    es
+    push    di
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    mov     di, EBDA_PCI_ROOT_MAP_OFF
+    xor     eax, eax
+    mov     cx, 8
+    cld
+    rep     stosd
+    xor     cx, cx
+.pre_root_bus:
+    cmp     cx, PCI_MAX_BUS
+    jae     .pre_root_done
+    test    cx, cx
+    jz      .pre_root_mark
+    xor     bl, bl
+.pre_root_dev:
+    movzx   eax, cl
+    shl     eax, 16
+    movzx   edx, bl
+    shl     edx, 11
+    or      eax, edx
+    call    pci_read_dword
+    cmp     ax, 0xFFFF
+    je      .pre_root_dnext
+    test    ax, ax
+    jz      .pre_root_dnext
+.pre_root_mark:
+    movzx   eax, cx
+    bts     [es:EBDA_PCI_ROOT_MAP_OFF], eax
+    jmp     .pre_root_next
+.pre_root_dnext:
+    inc     bl
+    cmp     bl, PCI_MAX_DEV
+    jb      .pre_root_dev
+.pre_root_next:
+    inc     cx
+    jmp     .pre_root_bus
+.pre_root_done:
+    pop     di
+    pop     es
 
     xor     bh, bh                          ; start at root bus 0; follow P2P bridges
     call    .scan_bus
+
+    ; Scan any unvisited extra host/root buses recorded above (e.g. pxb-pcie, multi-socket roots)
+    mov     cx, 1
+.scan_extra_root:
+    cmp     cx, PCI_MAX_BUS
+    jae     .scan_extra_done
+    movzx   eax, cx
+    bt      [es:SCRATCH_PCI_BUS_VISITED], eax
+    jc      .scan_extra_next
+    push    es
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    movzx   eax, cx
+    bt      [es:EBDA_PCI_ROOT_MAP_OFF], eax
+    pop     es
+    jnc     .scan_extra_next
+    push    cx
+    mov     bh, cl
+    mov     byte [es:SCRATCH_PCI_IRQ_SWIZZLE], 0
+    call    .scan_bus
+    pop     cx
+.scan_extra_next:
+    inc     cx
+    jmp     .scan_extra_root
+.scan_extra_done:
 
     pop     es
     popad
@@ -68,6 +153,12 @@ pci_scan_devices:
 ; Enumerate all present devices/functions on bus BH and recurse into P2P bridges.
 ; Input: BH=bus, ES=0x0000. Preserves all GP registers used by caller.
 .scan_bus:
+    push    eax
+    movzx   eax, bh
+    bts     [es:SCRATCH_PCI_BUS_VISITED], eax
+    pop     eax
+    jc      .scan_bus_ret
+
     push    eax
     push    ebx
     push    ecx
@@ -155,6 +246,7 @@ pci_scan_devices:
     pop     ecx
     pop     ebx
     pop     eax
+.scan_bus_ret:
     ret
 
 ; Program/follow a PCI-to-PCI bridge at ESI (BH=cur_bus, BL=slot, CL=func, ES=0).
@@ -193,15 +285,65 @@ pci_scan_devices:
 .p2p_bump_next:
     mov     [es:SCRATCH_PCI_NEXT_BUS], cx
 .p2p_follow_existing:
+    ; Ensure pre-configured bridge decodes IO/MEM/BM for downstream devices
+    mov     eax, esi
+    or      eax, 0x04
+    call    pci_read_dword
+    or      al, 0x07
+    mov     ecx, eax
+    mov     eax, esi
+    or      eax, 0x04
+    call    pci_write_dword
+    ; Accumulate IRQ swizzle and track VGA presence across downstream scan
+    movzx   ecx, byte [es:SCRATCH_PCI_IRQ_SWIZZLE]
+    push    cx
+    movzx   edx, bl
+    add     cx, dx
+    and     cl, 3
+    mov     [es:SCRATCH_PCI_IRQ_SWIZZLE], cl
+    movzx   ecx, byte [es:SCRATCH_VGA_FOUND]
+    push    cx
     mov     bh, ah
     call    .scan_bus
+    pop     cx
+    cmp     [es:SCRATCH_VGA_FOUND], cl
+    je      .p2p_ex_no_vga
+    mov     eax, esi
+    or      eax, 0x3C
+    call    pci_read_dword
+    or      eax, 0x00080000                 ; Bridge Control (0x3E) bit 3 = VGA Enable
+    mov     ecx, eax
+    mov     eax, esi
+    or      eax, 0x3C
+    call    pci_write_dword
+.p2p_ex_no_vga:
+    pop     cx
+    mov     [es:SCRATCH_PCI_IRQ_SWIZZLE], cl
     jmp     .p2p_exit
 
 .p2p_assign_bus:
+    ; Skip any bus already populated as a host root bus or visited
     movzx   edx, word [es:SCRATCH_PCI_NEXT_BUS]
+.p2p_find_free_bus:
     cmp     dx, PCI_MAX_BUS
     jae     .p2p_exit
-    inc     word [es:SCRATCH_PCI_NEXT_BUS]
+    movzx   eax, dx
+    bt      [es:SCRATCH_PCI_BUS_VISITED], eax
+    jc      .p2p_try_next_bus
+    push    es
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    movzx   eax, dx
+    bt      [es:EBDA_PCI_ROOT_MAP_OFF], eax
+    pop     es
+    jnc     .p2p_got_free_bus
+.p2p_try_next_bus:
+    inc     dx
+    jmp     .p2p_find_free_bus
+.p2p_got_free_bus:
+    mov     ax, dx
+    inc     ax
+    mov     [es:SCRATCH_PCI_NEXT_BUS], ax
 
     ; Program Primary=BH, Secondary=DL, Subordinate=0xFF while preserving byte 3
     and     eax, 0xFF000000
@@ -242,10 +384,32 @@ pci_scan_devices:
     mov     word [es:SCRATCH_PCI_IO_NEXT], 0xF000
 .p2p_io_prep_done:
 
+    movzx   ecx, byte [es:SCRATCH_PCI_IRQ_SWIZZLE]
+    push    cx
+    movzx   eax, bl
+    add     cx, ax
+    and     cl, 3
+    mov     [es:SCRATCH_PCI_IRQ_SWIZZLE], cl
+    movzx   ecx, byte [es:SCRATCH_VGA_FOUND]
+    push    cx
     mov     bh, dl
     call    .scan_bus
+    pop     cx
+    cmp     [es:SCRATCH_VGA_FOUND], cl
+    je      .p2p_new_no_vga
+    mov     eax, esi
+    or      eax, 0x3C
+    call    pci_read_dword
+    or      eax, 0x00080000                 ; Bridge Control (0x3E) bit 3 = VGA Enable
+    mov     ecx, eax
+    mov     eax, esi
+    or      eax, 0x3C
+    call    pci_write_dword
+.p2p_new_no_vga:
+    pop     cx
+    mov     [es:SCRATCH_PCI_IRQ_SWIZZLE], cl
 
-    ; Configure bridge I/O window (reg 0x1C low 16 bits, 4 KiB granularity)
+    ; Configure bridge I/O window (reg 0x1C low 16 bits, preserve non-RW1C upper word carefully)
     pop     dx                              ; aligned_io
     pop     cx                              ; orig_io
     movzx   eax, word [es:SCRATCH_PCI_IO_NEXT]
@@ -272,12 +436,7 @@ pci_scan_devices:
     movzx   ecx, ax
     mov     eax, esi
     or      eax, 0x1C
-    call    pci_read_dword
-    and     eax, 0xFFFF0000
-    or      ecx, eax
-    mov     eax, esi
-    or      eax, 0x1C
-    call    pci_write_dword
+    call    pci_write_word_low
     mov     eax, esi
     or      eax, 0x04
     call    pci_read_dword
@@ -289,15 +448,10 @@ pci_scan_devices:
     jmp     .p2p_io_done
 .p2p_no_io_used:
     mov     [es:SCRATCH_PCI_IO_NEXT], cx
+    mov     ecx, 0x000000F0                 ; closed (limit < base)
     mov     eax, esi
     or      eax, 0x1C
-    call    pci_read_dword
-    and     eax, 0xFFFF0000
-    or      eax, 0x000000F0                 ; closed (limit < base)
-    mov     ecx, eax
-    mov     eax, esi
-    or      eax, 0x1C
-    call    pci_write_dword
+    call    pci_write_word_low
 .p2p_io_done:
 
     ; Configure bridge MMIO32 window (reg 0x20, 1 MiB granularity)
@@ -426,6 +580,7 @@ pci_scan_devices:
     jne     .fn_done
 
     ; Route PIRQ[A..D] -> IRQ [10, 10, 11, 11] on Intel ISA/LPC bridge
+    mov     byte [es:SCRATCH_INTEL_PIRQ], 1
     mov     eax, esi
     or      eax, 0x60
     mov     ecx, 0x0B0B0A0A
@@ -437,14 +592,27 @@ pci_scan_devices:
     or      al, 0x0E
     out     dx, al
 
-    ; ICH9/Q35+ PCIe LPC bridges (DID >= 0x2900) also expose PIRQE..H and PMBASE
+    ; Explicitly whitelist Intel ICH6-ICH9 / Q35 / 3-5 Series LPC bridges (exclude PIIX3/4/5 0x7000..0x7FFF!)
     mov     eax, esi
     call    pci_read_dword
     shr     eax, 16
-    cmp     ax, 0x2900
+    cmp     ax, 0x2640                      ; ICH6 (0x2640..0x2642)
     jb      .fn_done
-    cmp     ax, 0xA000                      ; Intel 100+ series moved PMBASE to PMC
-    jae     .fn_done
+    cmp     ax, 0x3B1F                      ; through Intel 5-Series/3400 PCH
+    jbe     .ich6_lpc_ok
+    cmp     ax, 0x1C40                      ; Intel 6-Series..9-Series / C200..C220 LPC
+    jb      .fn_done
+    cmp     ax, 0x1D41
+    jbe     .ich6_lpc_ok
+    cmp     ax, 0x1E40
+    jb      .fn_done
+    cmp     ax, 0x1E5F
+    jbe     .ich6_lpc_ok
+    cmp     ax, 0x8C40
+    jb      .fn_done
+    cmp     ax, 0x8CCF
+    ja      .fn_done
+.ich6_lpc_ok:
 
     ; Route PIRQE..H (reg 0x68) and enable PMBASE on PCIe LPC bridge (do NOT touch
     ; reg 0x80 LPC_IO_DEC here — bit 0 would remap COM1 from 0x3F8 to 0x2F8!)
@@ -584,8 +752,12 @@ pci_scan_devices:
     cmp     ecx, 4
     ja      .check_boot_roles
 
-    ; Standard PCI swizzle: pirq = (slot + pin - 1) & 3
+    ; Only write PCI Interrupt Line (0x3C) on Intel PIIX/ICH PIRQ bridges
+    cmp     byte [es:SCRATCH_INTEL_PIRQ], 1
+    jne     .check_boot_roles
+    ; Cumulative PCI swizzle across bridge hops: pirq = (swizzle + slot + pin - 1) & 3
     movzx   edx, bl
+    add     dl, [es:SCRATCH_PCI_IRQ_SWIZZLE]
     add     edx, ecx
     dec     edx
     and     edx, 3
@@ -610,9 +782,19 @@ pci_scan_devices:
     jmp     .fn_done
 
 .record_vga:
+    ; Prefer VGA-compatible controller (subclass 0x00) over 3D/compute display controllers
+    mov     eax, edi
+    shr     eax, 16
+    and     al, 0xFF                        ; AL = display subclass
     cmp     byte [es:SCRATCH_VGA_FOUND], 1
+    jne     .rec_vga_store
+    cmp     byte [es:SCRATCH_VGA_SUBCLASS], 0x00
     je      .fn_done
+    cmp     al, 0x00
+    jne     .fn_done
+.rec_vga_store:
     mov     byte [es:SCRATCH_VGA_FOUND], 1
+    mov     byte [es:SCRATCH_VGA_SUBCLASS], al
     mov     byte [es:SCRATCH_VGA_BUS], bh
     mov     eax, esi
     shr     eax, 8
@@ -642,6 +824,8 @@ pci_scan_devices:
     mov     eax, esi
     or      eax, 0x24
     call    pci_read_dword
+    test    al, 0x01                        ; reject I/O BAR
+    jnz     .rec_ahci_done
     and     eax, 0xFFFFFFF0
     test    eax, eax
     jz      .rec_ahci_done
@@ -718,6 +902,75 @@ pci_scan_devices:
     je      .rec_ehci
     cmp     al, PCI_PROGIF_XHCI
     je      .rec_xhci
+    cmp     al, PCI_PROGIF_UHCI
+    je      .rec_uhci
+    cmp     al, PCI_PROGIF_OHCI
+    je      .rec_ohci
+    jmp     .fn_done
+
+.rec_uhci:
+    push    es
+    push    bx
+    movzx   bx, byte [es:SCRATCH_UHCI_COUNT]
+    cmp     bx, USB_LEG_MAX_CTRL
+    jae     .rec_uhci_done
+    mov     eax, esi
+    or      eax, 0x20                       ; BAR4 I/O base
+    call    pci_read_dword
+    test    al, 0x01
+    jz      .rec_uhci_done
+    and     ax, 0xFFE0
+    jz      .rec_uhci_done
+    push    ax
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    pop     ax
+    shl     bx, 1
+    mov     [es:EBDA_UHCI_BARS_OFF + bx], ax
+    xor     bx, bx
+    mov     es, bx
+    mov     byte [es:SCRATCH_UHCI_FOUND], 1
+    inc     byte [es:SCRATCH_UHCI_COUNT]
+.rec_uhci_done:
+    pop     bx
+    pop     es
+    jmp     .fn_done
+
+.rec_ohci:
+    push    es
+    push    bx
+    movzx   bx, byte [es:SCRATCH_OHCI_COUNT]
+    cmp     bx, USB_LEG_MAX_CTRL
+    jae     .rec_ohci_done
+    mov     eax, esi
+    or      eax, 0x10                       ; BAR0 MMIO base
+    call    pci_read_dword
+    test    al, 0x01
+    jnz     .rec_ohci_done
+    mov     edx, eax
+    and     al, 0x06
+    cmp     al, 0x04
+    jne     .rec_ohci_bar_ok
+    mov     eax, esi
+    or      eax, 0x14
+    call    pci_read_dword
+    test    eax, eax
+    jnz     .rec_ohci_done
+.rec_ohci_bar_ok:
+    and     edx, 0xFFFFFFF0
+    test    edx, edx
+    jz      .rec_ohci_done
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    shl     bx, 2
+    mov     [es:EBDA_OHCI_BARS_OFF + bx], edx
+    xor     bx, bx
+    mov     es, bx
+    mov     byte [es:SCRATCH_OHCI_FOUND], 1
+    inc     byte [es:SCRATCH_OHCI_COUNT]
+.rec_ohci_done:
+    pop     bx
+    pop     es
     jmp     .fn_done
 
 .rec_ehci:
@@ -729,6 +982,8 @@ pci_scan_devices:
     mov     eax, esi
     or      eax, 0x10
     call    pci_read_dword
+    test    al, 0x01                        ; reject I/O BAR
+    jnz     .rec_ehci_done
     mov     edx, eax
     and     al, 0x06
     cmp     al, 0x04
@@ -742,10 +997,15 @@ pci_scan_devices:
     and     edx, 0xFFFFFFF0
     test    edx, edx
     jz      .rec_ehci_done
+    ; Store PCI BDF for EHCI (needed by USBLEGSUP EECP handoff)
     mov     ax, EBDA_RSVD_SEG
     mov     es, ax
     shl     bx, 2
     mov     [es:EBDA_EHCI_BARS_OFF + bx], edx
+    shr     bx, 1
+    mov     eax, esi
+    shr     eax, 8
+    mov     [es:EBDA_EHCI_BDF_OFF + bx], ax
     xor     bx, bx
     mov     es, bx
     mov     byte [es:SCRATCH_USB_FOUND], 1
@@ -769,6 +1029,8 @@ pci_scan_devices:
     mov     eax, esi
     or      eax, 0x10
     call    pci_read_dword
+    test    al, 0x01                        ; reject I/O BAR
+    jnz     .rec_xhci_done
     mov     edx, eax
     and     al, 0x06
     cmp     al, 0x04
@@ -900,6 +1162,8 @@ pci_allocate_endpoint_bars:
     ; 32-bit unreal-mode bios drivers can access them directly.
     cmp     byte [esp + 5], 1
     jne     .mmio_32_check
+    cmp     ebx, 0x24                       ; guard against malformed 64-bit flag in last BAR5
+    jae     .mmio_advance
     mov     eax, esi
     or      eax, ebx
     add     eax, 4
@@ -973,7 +1237,7 @@ pci_allocate_endpoint_bars:
     mov     ecx, eax
     add     ecx, edx
     jc      .mmio_advance
-    cmp     ecx, 0xFEBF0000                 ; keep below 0xFEC00000 IOAPIC/LAPIC
+    cmp     ecx, 0xFEB00000                 ; unified limit matching P2P bridge MMIO window
     ja      .mmio_advance
 
     mov     [es:SCRATCH_PCI_MMIO_NEXT], ecx
@@ -1069,6 +1333,20 @@ pci_allocate_endpoint_bars:
     pop     edx
     pop     ecx
     pop     eax
+    ret
+
+; Write low 16 bits of ECX to dword-aligned PCI reg EAX without writing back upper RW1C status bits (e.g., 0x1E).
+pci_write_word_low:
+    push    dx
+    push    eax
+    mov     dx, PCI_CONFIG_ADDR
+    and     eax, 0xFFFFFFFC
+    out     dx, eax
+    mov     dx, PCI_CONFIG_DATA
+    mov     ax, cx
+    out     dx, ax
+    pop     eax
+    pop     dx
     ret
 
 ; PIRQ[0..3] -> IRQ mapping

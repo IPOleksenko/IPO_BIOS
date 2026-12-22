@@ -2,10 +2,10 @@
 
 BITS 16
 
+; Returns AX = 1 if A20 is enabled, 0 otherwise.
 a20_enable:
     push    ds
     push    es
-    push    ax
     push    cx
 
     call    a20_test
@@ -34,7 +34,7 @@ a20_enable:
     ; Fallback: enable A20 through PS/2 controller output port (0xD1 -> 0xDF)
     in      al, 0x64
     cmp     al, 0xFF
-    je      .a20_done
+    je      .a20_final_test
     call    ps2_wait_write
     mov     al, 0xD1                        ; Write output port
     out     0x64, al
@@ -45,11 +45,11 @@ a20_enable:
     mov     al, 0xFF                        ; Pulse/null command to latch output port
     out     0x64, al
     call    ps2_wait_write
+.a20_final_test:
     call    a20_test
 
 .a20_done:
     pop     cx
-    pop     ax
     pop     es
     pop     ds
     ret
@@ -57,6 +57,10 @@ a20_enable:
 ; Test A20 by checking whether 0x0000:0x0500 and 0xFFFF:0x0510 (1 MiB alias) wrap.
 ; Returns AX = 1 if enabled, 0 if disabled.
 a20_test:
+    pushf
+    cli
+    push    ds
+    push    es
     push    cx
     push    si
     push    di
@@ -90,5 +94,8 @@ a20_test:
     pop     di
     pop     si
     pop     cx
+    pop     es
+    pop     ds
+    popf
     ret
 

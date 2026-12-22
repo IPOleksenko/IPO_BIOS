@@ -67,6 +67,8 @@ bios_entry:
     ; Delegates to Option ROM through INT 42h if loaded, else native INT 10h handler
     mov     ax, 0x0003
     int     0x10
+    xor     ax, ax
+    mov     es, ax                          ; restore ES in case Option ROM modified it
 
     call    fw_render_header
 .skip_vga_init:
@@ -133,8 +135,20 @@ bios_entry:
 
 .check_xhci_storage:
     call    xhci_init
-    jc      .storage_init_done
+    jc      .check_uhci_storage
     mov     si, msg_xhci_ready
+    call    fw_log
+
+.check_uhci_storage:
+    call    uhci_init
+    jc      .check_ohci_storage
+    mov     si, msg_uhci_ready
+    call    fw_log
+
+.check_ohci_storage:
+    call    ohci_init
+    jc      .storage_init_done
+    mov     si, msg_ohci_ready
     call    fw_log
 
 .storage_init_done:
@@ -155,11 +169,30 @@ fw_16bit_mode:
     mov     si, msg_fw_16bit
     call    fw_log
 
+    ; Mask both PICs in pure 16-bit mode (no full IRQ IVT installed)
+    mov     al, 0xFF
+    out     0x21, al
+    out     0xA1, al
+
     ; Floating-bus check before 16-bit ATA PIO wait
     mov     dx, ATA_PRI_STATUS
     in      al, dx
     cmp     al, 0xFF
     je      .no_16bit_boot
+
+    ; Wait for ATA BSY to clear before selecting drive / issuing READ SECTORS
+    mov     bx, 32
+.ata16_bsy_outer:
+    mov     cx, 0xFFFF
+.ata16_bsy_wait:
+    in      al, dx
+    test    al, 0x80
+    jz      .ata16_bsy_ok
+    loop    .ata16_bsy_wait
+    dec     bx
+    jnz     .ata16_bsy_outer
+    jmp     .no_16bit_boot
+.ata16_bsy_ok:
 
     ; Read MBR sector 0 (CHS 0/0/1, LBA 0) via pure 16-bit ATA PIO
     mov     dx, ATA_PRI_DRIVE_HEAD
@@ -215,8 +248,7 @@ fw_16bit_mode:
     mov     ss, ax
     mov     sp, MBR_OFF
     mov     dl, 0x80
-    sti
-    jmp     MBR_SEG:MBR_OFF
+    jmp     MBR_SEG:MBR_OFF                 ; keep IF=0 (PICs masked in 16-bit mode)
 
 .no_16bit_boot:
     mov     si, msg_fw_16bit_halt
@@ -328,6 +360,15 @@ fw_log:
     lodsb
     test    al, al
     jz      .done
+    cmp     al, 10
+    jne     .emit
+    push    ax
+    mov     al, 13
+    mov     ah, 0x0E
+    mov     bx, 0x0007
+    int     0x10
+    pop     ax
+.emit:
     mov     ah, 0x0E
     mov     bx, 0x0007
     int     0x10
@@ -399,6 +440,8 @@ fw_log_dec:
 %include "nvme.asm"
 %include "usb_ehci.asm"
 %include "usb_xhci.asm"
+%include "usb_uhci.asm"
+%include "usb_ohci.asm"
 %include "ivt.asm"
 %include "acpi.asm"
 %include "int10.asm"
@@ -423,5 +466,7 @@ msg_atapi_ready db "[IPO_BIOS] SATA ATAPI optical drive(s) registered", 10, 0
 msg_nvme_ready  db "[IPO_BIOS] NVMe controller active (NVM Express namespace(s) linked)", 10, 0
 msg_usb_ready   db "[IPO_BIOS] USB EHCI Mass Storage active (USB drive(s) registered)", 10, 0
 msg_xhci_ready  db "[IPO_BIOS] USB xHCI Mass Storage active (USB drive(s) registered)", 10, 0
+msg_uhci_ready  db "[IPO_BIOS] USB UHCI Mass Storage active (USB drive(s) registered)", 10, 0
+msg_ohci_ready  db "[IPO_BIOS] USB OHCI Mass Storage active (USB drive(s) registered)", 10, 0
 msg_fw_16bit    db "[IPO_BIOS] 16-bit CPU mode active. Reading MBR via 16-bit ATA PIO...", 10, 0
 msg_fw_16bit_halt db "[IPO_BIOS] No bootable 16-bit MBR found. System halted.", 10, 0

@@ -2,7 +2,7 @@
 
 bios: $(BIOS_BIN)
 
-# Assemble raw bios payload (max 32 KiB)
+# Assemble raw bios payload (max 56 KiB)
 $(BIOS_PAYLOAD): $(SRCS)
 	@mkdir -p $(BIN)
 	$(ASM) $(ASM_FLAGS) $(SRC)/entry.asm -o $@

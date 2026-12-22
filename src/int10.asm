@@ -22,8 +22,12 @@ int10h_handler:
     push    ax
     mov     al, 13
     call    serial_tx_char
+    push    ds
+    push    es
     mov     ah, 0x0E
     int     0x42
+    pop     es
+    pop     ds
     pop     ax
 .v_tx:
     push    ax
@@ -31,7 +35,11 @@ int10h_handler:
     pop     ax
 
 .call_video_rom:
+    push    ds
+    push    es
     int     0x42
+    pop     es
+    pop     ds
     push    ax
     pushf
     pop     ax
@@ -144,7 +152,6 @@ int10h_handler:
     jmp     .tt_save_cursor
 
 .tt_lf:
-    xor     dl, dl
     inc     dh
 .tt_check_scroll:
     cmp     dh, 25
@@ -173,6 +180,7 @@ int10h_handler:
     mov     word [es:0x044C], 4096          ; page size
     mov     word [es:0x044E], 0             ; page offset
     mov     word [es:0x0450], 0             ; cursor (0, 0)
+    mov     word [es:0x0460], 0x0607        ; standard text cursor shape
     mov     byte [es:0x0462], 0             ; active page
     mov     word [es:0x0463], CRT_ADDR_PORT ; CRTC base
     mov     byte [es:0x0484], 24            ; rows - 1
@@ -537,7 +545,7 @@ vga_hardware_init:
     out     dx, ax
     mov     ax, 0x0302                      ; Planes 0 & 1
     out     dx, ax
-    mov     ax, 0x0304                      ; odd/even
+    mov     ax, 0x0204                      ; odd/even (SR04 bit 1=1, reserved bit 0=0)
     out     dx, ax
     mov     ax, 0x0300
     out     dx, ax

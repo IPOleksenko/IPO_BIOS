@@ -91,6 +91,7 @@ ahci_get_ctrl_bar:
 ahci_init:
     pushad
     push    es
+    push    fs
 
     xor     ax, ax
     mov     es, ax
@@ -173,15 +174,17 @@ ahci_init:
     cmp     eax, 0xFFFFFFFF                 ; no valid device signature reported
     je      .next_port
 
-    ; Inspect PxSIG (+0x24): SATA disk vs ATAPI optical (0xEB140101)
+    ; Reject invalid/uninitialized PxSIG=0x00000000; accept only SATA disk (0x00000101) / ATAPI
+    test    eax, eax
+    jz      .next_port
     cmp     eax, 0x96690101                 ; Port Multiplier (not yet handled)
     je      .next_port
     cmp     eax, 0xC33C0101                 ; SEMB enclosure
     je      .next_port
     cmp     eax, 0xEB140101                 ; SATA ATAPI optical drive
     je      .reg_atapi
-
-    ; Standard SATA disk (0x00000101 or unspecified)
+    cmp     eax, 0x00000101                 ; Standard SATA disk
+    jne     .next_port
     mov     byte [es:SCRATCH_AHCI_PORT_N], cl
     mov     dword [es:SCRATCH_AHCI_PXBASE], edi
     push    ecx
@@ -218,12 +221,14 @@ ahci_init:
     test    ebp, ebp
     jz      .ahci_not_found
 
+    pop     fs
     pop     es
     popad
     clc
     ret
 
 .ahci_not_found:
+    pop     fs
     pop     es
     popad
     stc
@@ -236,11 +241,12 @@ ahci_stop_port:
     a32 mov eax, [fs:edi + 0x18]
     and     eax, ~0x0011
     a32 mov [fs:edi + 0x18], eax
-    mov     si, 0x1000
+    mov     si, 0xFFFF
 .st_wait:
     a32 mov eax, [fs:edi + 0x18]
     test    eax, 0xC000
     jz      .st_done
+    pause
     dec     si
     jnz     .st_wait
 .st_done:
@@ -275,8 +281,14 @@ ahci_start_port:
     a32 mov eax, [fs:edi + 0x20]
     test    al, 0x88                        ; BSY | DRQ
     jz      .sp_tfd_ok
+    pause
     dec     si
     jnz     .sp_wait_tfd
+    pop     si                              ; TFD stuck busy/DRQ: do NOT start ST
+    pop     ebx
+    pop     eax
+    stc
+    ret
 .sp_tfd_ok:
     a32 mov eax, [fs:edi + 0x18]
     or      eax, 0x0001                     ; ST
@@ -284,6 +296,7 @@ ahci_start_port:
     pop     si
     pop     ebx
     pop     eax
+    clc
     ret
 
 ; Read sectors using AHCI DMA for a specific controller & port.
@@ -299,6 +312,7 @@ ahci_read_sectors:
     pushad
     push    ds
     push    es
+    push    fs
 
     movzx   ebp, al                         ; port number
     mov     ax, es
@@ -331,9 +345,15 @@ ahci_read_sectors:
     jbe     .ahci_batch_ok
     mov     cx, 8192
 .ahci_batch_ok:
+    ; Bounce odd-aligned destination buffers (AHCI PRDT DBA bit 0 is reserved = 0)
+    test    ebp, 1
+    jz      .ahci_aligned_buf
+    mov     cx, 1
+.ahci_aligned_buf:
     call    ahci_stop_port
     xor     al, al                          ; non-ATAPI
     call    ahci_start_port
+    jc      .cmd_error_batch
 
     ; Command header slot 0: PRDTL=1, CFL=5 dwords -> 0x00010005
     mov     esi, AHCI_CMD_LIST_ADDR
@@ -357,8 +377,14 @@ ahci_read_sectors:
     a32 mov [fs:esi + 0x0C], eax
     a32 mov dword [fs:esi + 0x10], 0
 
-    ; PRDT entry 0 (+0x80)
+    ; PRDT entry 0 (+0x80) — bounce odd EBP via IO_SECTOR_BOUNCE_ADDR
+    test    ebp, 1
+    jz      .ahci_prdt_direct
+    a32 mov dword [fs:esi + 0x80], IO_SECTOR_BOUNCE_ADDR
+    jmp     .ahci_prdt_hi
+.ahci_prdt_direct:
     a32 mov [fs:esi + 0x80], ebp
+.ahci_prdt_hi:
     a32 mov dword [fs:esi + 0x84], 0
     a32 mov dword [fs:esi + 0x88], 0
     movzx   eax, cx
@@ -371,7 +397,7 @@ ahci_read_sectors:
     a32 mov dword [fs:edi + 0x38], 0x00000001
 
     push    cx
-    mov     ecx, 0x000FFFFF
+    mov     ecx, 0x00FFFFFF
 .poll_ci:
     a32 mov eax, [fs:edi + 0x38]
     test    eax, 0x00000001
@@ -379,6 +405,7 @@ ahci_read_sectors:
     a32 mov eax, [fs:edi + 0x10]            ; PxIS bit 30 = TFES (Task File Error Status)
     test    eax, 0x40000000
     jnz     .cmd_error_batch
+    pause
     dec     ecx
     jnz     .poll_ci
     jmp     .cmd_error_batch
@@ -389,6 +416,23 @@ ahci_read_sectors:
     jnz     .cmd_error_batch
 
     call    ahci_stop_port
+    test    ebp, 1
+    jz      .ahci_no_bounce_copy
+    push    esi
+    push    ecx
+    mov     esi, IO_SECTOR_BOUNCE_ADDR
+    mov     ecx, 512
+.ahci_bcopy:
+    a32 mov al, [fs:esi]
+    a32 mov [fs:ebp], al
+    inc     esi
+    inc     ebp
+    dec     ecx
+    jnz     .ahci_bcopy
+    sub     ebp, 512
+    pop     ecx
+    pop     esi
+.ahci_no_bounce_copy:
     pop     ax                              ; AX = batch count
     pop     ebx
     pop     cx
@@ -400,6 +444,7 @@ ahci_read_sectors:
     sub     cx, ax
     jnz     .ahci_batch_loop
 
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -413,6 +458,7 @@ ahci_read_sectors:
     pop     cx
 .cmd_error:
     call    ahci_stop_port
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -422,6 +468,7 @@ ahci_read_sectors:
 
 .ahci_bad_ctrl:
     add     sp, 4
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -442,6 +489,7 @@ ahci_atapi_read_sectors:
     pushad
     push    ds
     push    es
+    push    fs
 
     movzx   ebp, al                         ; port number
 
@@ -475,6 +523,7 @@ ahci_atapi_read_sectors:
     call    ahci_stop_port
     mov     al, 1                           ; ATAPI mode (PxCMD.ATAPI = 1)
     call    ahci_start_port
+    jc      .at_err
 
     ; Command header slot 0: PRDTL=1, A(bit 5)=1, CFL=5 -> 0x00010025
     mov     esi, AHCI_CMD_LIST_ADDR
@@ -483,9 +532,9 @@ ahci_atapi_read_sectors:
     a32 mov dword [fs:esi + 0x08], AHCI_CMD_TAB_ADDR
     a32 mov dword [fs:esi + 0x0C], 0
 
-    ; 20 B H2D FIS: ATA PACKET (0xA0), Features=0x01 (DMA), C=1, type 0x27
+    ; 20 B H2D FIS: ATA PACKET (0xA0), Features=0x05 (DMA | DMADIR=device-to-host), C=1, type 0x27
     mov     esi, AHCI_CMD_TAB_ADDR
-    a32 mov dword [fs:esi + 0x00], 0x01A08027
+    a32 mov dword [fs:esi + 0x00], 0x05A08027
     a32 mov dword [fs:esi + 0x04], 0x40000000
     a32 mov dword [fs:esi + 0x08], 0
     a32 mov dword [fs:esi + 0x0C], 0
@@ -510,21 +559,25 @@ ahci_atapi_read_sectors:
 
     a32 mov dword [fs:edi + 0x38], 0x00000001
 
-    mov     ecx, 0x001FFFFF
+    mov     ecx, 0x00FFFFFF
 .at_poll:
     a32 mov eax, [fs:edi + 0x38]
     test    eax, 0x00000001
     jz      .at_done
-    a32 mov eax, [fs:edi + 0x20]
-    test    al, 0x01
+    a32 mov eax, [fs:edi + 0x10]            ; PxIS bit 30 = TFES
+    test    eax, 0x40000000
     jnz     .at_err
+    a32 mov eax, [fs:edi + 0x20]
+    test    al, 0x21                        ; ERR | DF
+    jnz     .at_err
+    pause
     dec     ecx
     jnz     .at_poll
     jmp     .at_err
 
 .at_done:
     a32 mov eax, [fs:edi + 0x20]
-    test    al, 0x01
+    test    al, 0x21                        ; ERR | DF
     jnz     .at_err
     call    ahci_stop_port
 
@@ -550,6 +603,7 @@ ahci_atapi_read_sectors:
     dec     cx
     jnz     .at_sector_loop
 
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -561,6 +615,7 @@ ahci_atapi_read_sectors:
     call    ahci_stop_port
     pop     ebx
     pop     cx
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -570,6 +625,7 @@ ahci_atapi_read_sectors:
 
 .at_bad_ctrl:
     add     sp, 4
+    pop     fs
     pop     es
     pop     ds
     popad

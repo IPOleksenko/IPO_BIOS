@@ -56,6 +56,8 @@ PCI_SUBCLASS_NVME     equ 0x08
 PCI_CLASS_DISPLAY     equ 0x03
 PCI_CLASS_SERIAL      equ 0x0C
 PCI_SUBCLASS_USB      equ 0x03
+PCI_PROGIF_UHCI       equ 0x00
+PCI_PROGIF_OHCI       equ 0x10
 PCI_PROGIF_EHCI       equ 0x20
 PCI_PROGIF_XHCI       equ 0x30
 OPTION_ROM_MAX_BLOCKS equ 255       ; up to 127.5 KiB window (0xC0000-0xDFFFF, 8-bit header count)
@@ -162,22 +164,39 @@ SCRATCH_XHCI_FOUND_DRV   equ 0x05CA ; byte: >=1 if any xHCI BOT drive registered
 SCRATCH_NVME_FOUND_DRV   equ 0x05CB ; byte: >=1 if any NVMe namespace registered
 SCRATCH_ACPI_PIT2_DEAD   equ 0x05CC ; byte: 1 if PIT Ch2 OUT2 timed out (skip repeated polls)
 SCRATCH_FW_HDR_ACTIVE    equ 0x05CD ; byte: 1 if row 0 header is displayed and should stay pinned
+SCRATCH_XHCI_SCRATCH_EXT_CNT equ 0x05CE ; word: page count carved at SCRATCH_XHCI_SCRATCH_EXT
+SCRATCH_PCI_BUS_VISITED  equ 0x05D0 ; 32 B bitmap (256 buses: 0x05D0..0x05EF)
+SCRATCH_UHCI_FOUND       equ 0x05F0 ; byte
+SCRATCH_UHCI_COUNT       equ 0x05F1 ; byte
+SCRATCH_UHCI_FOUND_DRV   equ 0x05F2 ; byte
+SCRATCH_OHCI_FOUND       equ 0x05F3 ; byte
+SCRATCH_OHCI_COUNT       equ 0x05F4 ; byte
+SCRATCH_OHCI_FOUND_DRV   equ 0x05F5 ; byte
+SCRATCH_ATA_LBA48_MASK   equ 0x05F6 ; byte: bit (ch*2+drv) = 1 if LBA48 supported
+SCRATCH_VGA_SUBCLASS     equ 0x05F7 ; byte: recorded display subclass (prefer 0x00)
+SCRATCH_INTEL_PIRQ       equ 0x05F8 ; byte: 1 if Intel PIRQ ISA/LPC bridge present
+SCRATCH_PCI_IRQ_SWIZZLE  equ 0x05F9 ; byte: accumulated P2P bridge slot swizzle mod 4
+SCRATCH_NVME_QSIZE       equ 0x05FA ; byte: active NVMe IO queue depth (1..16)
+SCRATCH_NVME_TO_500MS    equ 0x05FB ; byte: active NVMe CAP.TO (500 ms units)
+SCRATCH_NVME_MDTS        equ 0x05FC ; byte: active NVMe Identify Controller MDTS
+USB_LEG_MAX_CTRL         equ 128
 
 ; Expanded reserved EBDA (0x90000..0x9FFFF = 64 KiB; RSDP in first 1 KiB at 0x90000 per ACPI spec)
 EBDA_RSVD_SEG            equ 0x9000
 EBDA_RSVD_BASE           equ 0x00090000
 EBDA_RSVD_KB             equ 576    ; conventional RAM below EBDA (0..0x90000)
 
-EBDA_E820_OFF            equ 0x0400 ; 3072 B @ 0x90400..0x90FFF (153 x 20 B entries)
+EBDA_E820_OFF            equ 0x0400 ; 3072 B @ 0x90400..0x90FFF (153 x 20 B entries, 12 B spare)
 EBDA_E820_MAX_ENTRIES    equ 153
 
 ; Dynamic INT 13h Drive Registry & Multi-Controller BAR Tables (@ 0x91000..0x91FFF)
 INT13_MAX_HD             equ 128    ; architectural limit of 8-bit DL (0x80..0xFF)
-MAX_CTRL_PER_CLASS       equ 128    ; up to 128 controllers per class (AHCI, NVMe, EHCI, xHCI)
+MAX_CTRL_PER_CLASS       equ 128    ; up to 128 controllers per class (AHCI, NVMe, EHCI, xHCI, UHCI, OHCI)
 
 EBDA_DRV_TYPE_OFF        equ 0x1000 ; 128 B @ 0x91000
 EBDA_DRV_UNIT_OFF        equ 0x1080 ; 128 B @ 0x91080 (port# / etc.)
 EBDA_DRV_CTRL_OFF        equ 0x1100 ; 128 B @ 0x91100 (controller index 0..127)
+EBDA_PCI_ROOT_MAP_OFF    equ 0x1180 ; 32 B  @ 0x91180 (temp bitmap of populated buses during pci_scan)
 EBDA_DRV_ARG_OFF         equ 0x1200 ; 512 B @ 0x91200 (dword arg per drive: NVMe NSID, etc.)
 EBDA_AHCI_BARS_OFF       equ 0x1400 ; 512 B @ 0x91400 (128 x dword BAR5)
 EBDA_NVME_BARS_OFF       equ 0x1600 ; 512 B @ 0x91600 (128 x dword BAR0)
@@ -192,6 +211,8 @@ DRV_TYPE_USB_BOT         equ 0x03
 DRV_TYPE_NVME            equ 0x04
 DRV_TYPE_SATA_ATAPI      equ 0x05
 DRV_TYPE_USB_XHCI        equ 0x06
+DRV_TYPE_USB_UHCI        equ 0x07
+DRV_TYPE_USB_OHCI        equ 0x08
 
 ; Architectural / protocol bounds
 XAPIC_MAX_ID             equ 254    ; xAPIC 8-bit IDs 0..254 (0xFF reserved broadcast)
@@ -209,13 +230,20 @@ ATAPI_BOUNCE_ADDR        equ 0x00092000 ; 2 KiB optical sector bounce buffer
 AHCI_CMD_LIST_ADDR       equ 0x00092800 ; 1 KiB Command List (1 KiB aligned)
 AHCI_RX_FIS_ADDR         equ 0x00092C00 ; 256 B Received FIS (256 B aligned)
 AHCI_CMD_TAB_ADDR        equ 0x00092D00 ; 512 B Command Table + ACMD + PRDT (128 B aligned)
+EBDA_EHCI_BDF_OFF        equ 0x2F00     ; 256 B @ 0x92F00..0x92FFF (128 x word PCI BDF for EHCI)
 
 EHCI_QH_ADDR             equ 0x00093000 ; 64 B aligned
 EHCI_QTD_ADDR            equ 0x00093100 ; 32 B aligned
 EHCI_CBW_ADDR            equ 0x00093200 ; 31 B CBW
-EHCI_CSW_ADDR            equ 0x00093280 ; 13 B CSW / 2432 B descriptor buffer
+EHCI_CSW_ADDR            equ 0x00093280 ; 13 B CSW / 2432 B descriptor buffer (init-only above 0x93A00)
+EBDA_IO_BOUNCE_OFF       equ 0x3A00     ; 512 B @ 0x93A00..0x93BFF (runtime single-sector bounce)
+IO_SECTOR_BOUNCE_ADDR    equ 0x00093A00
 EHCI_SETUP_ADDR          equ 0x00093C00 ; 8 B Setup packet
 EHCI_DESC_BUF_SIZE       equ (EHCI_SETUP_ADDR - EHCI_CSW_ADDR)
+EBDA_UV_OFF              equ 0x3C40     ; 64 B  @ 0x93C40..0x93C7F (UHCI mutable state)
+EBDA_OV_OFF              equ 0x3C80     ; 64 B  @ 0x93C80..0x93CBF (OHCI mutable state)
+EBDA_UHCI_BARS_OFF       equ 0x3CC0     ; 256 B @ 0x93CC0..0x93DBF (128 x word I/O base)
+EBDA_OHCI_BARS_OFF       equ 0x3DC0     ; 512 B @ 0x93DC0..0x93FBF (128 x dword MMIO base)
 
 NVME_ADMIN_SQ_ADDR       equ 0x00094000 ; 4 KiB
 NVME_ADMIN_CQ_ADDR       equ 0x00095000 ; 4 KiB
@@ -235,7 +263,8 @@ XHCI_DEV_CTX_ADDR        equ 0x0009BC00 ; 2 KiB (Device Context)
 XHCI_EP0_RING_ADDR       equ 0x0009C400 ; 1 KiB (64 TRBs)
 XHCI_BULK_IN_RING_ADDR   equ 0x0009C800 ; 1 KiB (64 TRBs)
 XHCI_BULK_OUT_RING_ADDR  equ 0x0009CC00 ; 1 KiB (64 TRBs)
-XHCI_CBW_ADDR            equ 0x0009D000 ; 31 B CBW
+XHCI_CBW_ADDR            equ 0x0009D000 ; 31 B CBW (also 4 KiB-aligned NVMe >512B bounce)
+NVME_4K_BOUNCE_ADDR      equ 0x0009D000 ; 4 KiB transient bounce (single-threaded polled I/O)
 XHCI_CSW_ADDR            equ 0x0009D040 ; 13 B CSW
 XHCI_DATA_BUF_ADDR       equ 0x0009D100 ; 3840 B descriptor/misc buffer
 XHCI_DESC_BUF_SIZE       equ 0x0F00

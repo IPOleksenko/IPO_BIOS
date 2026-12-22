@@ -133,12 +133,12 @@ acpi_init_tables:
     call    acpi_checksum_high
     mov     [es:ebx + 0x09], al
 
-    ; FACP (FADT, 116 B) at acpi_base + ACPI_FACP_OFF
+    ; FACP (FADT, 116 B, ACPI 1.0 Revision 1) at acpi_base + ACPI_FACP_OFF
     mov     ebx, edi
     add     ebx, ACPI_FACP_OFF
     mov     dword [es:ebx + 0x00], 'FACP'
     mov     dword [es:ebx + 0x04], 116
-    mov     byte  [es:ebx + 0x08], 0
+    mov     byte  [es:ebx + 0x08], 1
     mov     byte  [es:ebx + 0x09], 0
     call    acpi_fill_oem_fields_high
     mov     eax, edi
@@ -160,11 +160,11 @@ acpi_init_tables:
     call    acpi_checksum_high
     mov     [es:ebx + 0x09], al
 
-    ; MADT ('APIC') at acpi_base + ACPI_MADT_OFF
+    ; MADT ('APIC') at acpi_base + ACPI_MADT_OFF (Revision 1; bumped to 3 if Type 9 emitted)
     mov     ebx, edi
     add     ebx, ACPI_MADT_OFF
     mov     dword [es:ebx + 0x00], 'APIC'
-    mov     byte  [es:ebx + 0x08], 0
+    mov     byte  [es:ebx + 0x08], 1
     mov     byte  [es:ebx + 0x09], 0
     call    acpi_fill_oem_fields_high
 
@@ -207,7 +207,8 @@ acpi_init_tables:
     jmp     .madt_cpu_next
 
 .emit_type9:
-    ; Type 9: Processor Local x2APIC (16 B)
+    ; Type 9: Processor Local x2APIC (16 B) — requires MADT Revision >= 3 per ACPI spec
+    mov     byte  [es:ebx + 0x08], 3
     mov     byte  [es:ebp + 0], 9
     mov     byte  [es:ebp + 1], 16
     mov     word  [es:ebp + 2], 0        ; Reserved
@@ -243,7 +244,7 @@ acpi_init_tables:
     mov     word  [es:ebp + 8], 0x0000
     add     ebp, 10
 
-    ; Type 2 ISO: ISA IRQ 9 (ACPI SCI) -> GSI 9 (active low, level-triggered)
+    ; Type 2 ISO: ISA IRQ 9 (ACPI SCI) -> GSI 9 (active high, level-triggered, matching PIIX4/ICH9)
     mov     byte  [es:ebp + 0], 2
     mov     byte  [es:ebp + 1], 10
     mov     byte  [es:ebp + 2], 0        ; ISA
@@ -267,7 +268,7 @@ acpi_init_tables:
     and     ebx, ~15                     ; EBX = RSDT physical address
     mov     dword [es:ebx + 0x00], 'RSDT'
     mov     dword [es:ebx + 0x04], 44    ; 36 + 2 * 4 (FACP + MADT)
-    mov     byte  [es:ebx + 0x08], 0
+    mov     byte  [es:ebx + 0x08], 1
     mov     byte  [es:ebx + 0x09], 0
     mov     dword [es:ebx + 0x0A], 0
     mov     dword [es:ebx + 0x0E], 0
@@ -743,7 +744,7 @@ acpi_build_ebda_fallback:
     pushad
     mov     ebx, (EBDA_SEG << 4) + EBDA_MADT_OFF
     mov     dword [es:ebx + 0x00], 'APIC'
-    mov     byte  [es:ebx + 0x08], 0
+    mov     byte  [es:ebx + 0x08], 1
     mov     byte  [es:ebx + 0x09], 0
     call    acpi_fill_oem_fields_high
     mov     eax, [es:SCRATCH_LAPIC_BASE]
@@ -789,7 +790,7 @@ acpi_build_ebda_fallback:
     mov     ebx, (EBDA_SEG << 4) + EBDA_RSDT_OFF
     mov     dword [es:ebx + 0x00], 'RSDT'
     mov     dword [es:ebx + 0x04], 40
-    mov     byte  [es:ebx + 0x08], 0
+    mov     byte  [es:ebx + 0x08], 1
     mov     byte  [es:ebx + 0x09], 0
     call    acpi_fill_oem_fields_high
     mov     dword [es:ebx + 0x24], (EBDA_SEG << 4) + EBDA_MADT_OFF
@@ -827,6 +828,8 @@ acpi_enter_unreal:
     mov     es, bx
     and     eax, ~1
     mov     cr0, eax
+    jmp     short .rm1
+.rm1:
     xor     bx, bx
     mov     es, bx
     pop     bx
@@ -846,6 +849,8 @@ acpi_leave_unreal:
     mov     es, bx
     and     eax, ~1
     mov     cr0, eax
+    jmp     short .rm2
+.rm2:
     xor     bx, bx
     mov     es, bx
     pop     bx
@@ -879,6 +884,8 @@ ap_probe_stub:
     mov     es, bx
     and     eax, ~1
     mov     cr0, eax
+    jmp     short .ap_rm
+.ap_rm:
     xor     bx, bx
     mov     es, bx                       ; ES limit = 4 GiB, DS = 0
 
@@ -969,8 +976,9 @@ dsdt_sb_start:
     ; PCI0 root complex
     ACPI_AML_DEV "PCI0", 0x030AD041, 0x0CF8, 0x08, -1
 
-    ; Legacy PIC
+    ; Legacy PIC (master 0x20..0x21, slave 0xA0..0xA1)
     ACPI_AML_DEV "PIC_", 0x0000D041, 0x0020, 0x02, 2
+    ACPI_AML_DEV "PIC2", 0x0000D041, 0x00A0, 0x02, -1
 
     ; ISA DMA controller (no IRQ 4 — avoids collision with COM1)
     ACPI_AML_DEV "DMA1", 0x0002D041, 0x0000, 0x10, -1
@@ -984,11 +992,12 @@ dsdt_sb_start:
     ; PC speaker
     ACPI_AML_DEV "SPKR", 0x0008D041, 0x0061, 0x01, -1
 
-    ; PS/2 keyboard
+    ; PS/2 keyboard (owns i8042 data 0x60 and cmd/status 0x64)
     ACPI_AML_DEV "PS2K", 0x0303D041, 0x0060, 0x01, 1
+    ACPI_AML_DEV "PS2C", 0x0303D041, 0x0064, 0x01, -1
 
-    ; PS/2 mouse
-    ACPI_AML_DEV "PS2M", 0x130FD041, 0x0064, 0x01, 12
+    ; PS/2 mouse (shares i8042 controller, IRQ 12)
+    ACPI_AML_DEV "PS2M", 0x130FD041, 0x0064, 0x00, 12
 
     ; COM1 UART
     ACPI_AML_DEV "COM1", 0x0105D041, 0x03F8, 0x08, 4

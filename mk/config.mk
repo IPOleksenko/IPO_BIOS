@@ -14,7 +14,7 @@ TOOLS   := tools
 
 # Output binaries
 
-# Raw bios payload (max 32 KiB)
+# Raw bios payload (max 56 KiB)
 BIOS_PAYLOAD := $(BIN)/bios.bin
 
 # Final ROM image for emulation or flash chips
@@ -30,6 +30,8 @@ SRCS    := $(SRC)/entry.asm \
            $(SRC)/nvme.asm \
            $(SRC)/usb_ehci.asm \
            $(SRC)/usb_xhci.asm \
+           $(SRC)/usb_uhci.asm \
+           $(SRC)/usb_ohci.asm \
            $(SRC)/ivt.asm \
            $(SRC)/acpi.asm \
            $(SRC)/int10.asm \

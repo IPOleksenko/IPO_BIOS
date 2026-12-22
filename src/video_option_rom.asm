@@ -9,6 +9,7 @@ video_option_rom_init:
     pushad
     push    ds
     push    es
+    push    fs
 
     xor     ax, ax
     mov     es, ax
@@ -276,11 +277,16 @@ video_option_rom_init:
     mov     es, ax
 
     pop     ebp
-    ; Lock shadowed Option ROM DRAM read-only (PAM1/PAM2 = 0x11)
+    ; Lock only actual shadowed Option ROM slices (16 KiB per PAM nibble) read-only
     bt      ebp, 30
     jnc     .skip_pam_lock
+    push    es
+    mov     ax, 0xC000
+    mov     es, ax
+    movzx   cx, byte [es:2]                 ; size in 512 B blocks
+    pop     es
     mov     al, 0x11
-    call    .set_vrom_pam
+    call    .set_vrom_pam_sized
 .skip_pam_lock:
 
     ; Save Option ROM INT 10h vector at INT 42h ONLY if Option ROM actually hooked it
@@ -301,6 +307,7 @@ video_option_rom_init:
 
     mov     si, msg_dbg_video_rom_done
     call    fw_log
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -313,6 +320,7 @@ video_option_rom_init:
     xor     ecx, ecx
     call    pci_write_dword
 .no_video_rom:
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -326,6 +334,11 @@ video_option_rom_init:
     push    edx
     mov     bl, al
     ; Legacy 430/440/810/815/845/850/865/875/E7500 -> PAM1/PAM2 at 0x5A/0x5B
+    ; Match i430FX (0x0122 in Bochs, 0x122D in Intel 82437FX datasheet) before Core 0x01xx mask.
+    cmp     bp, 0x0122
+    je      .pam_legacy
+    cmp     bp, 0x122D
+    je      .pam_legacy
     cmp     bp, 0x1237
     je      .pam_legacy
     cmp     bp, 0x1250
@@ -333,15 +346,15 @@ video_option_rom_init:
     cmp     bp, 0x1130
     je      .pam_legacy
     cmp     bp, 0x1A30
-    je      .pam_legacy
+    je      .pam_pcie
     cmp     bp, 0x2530
     je      .pam_legacy
     cmp     bp, 0x2540
     je      .pam_legacy
     cmp     bp, 0x2570
-    je      .pam_legacy
+    je      .pam_pcie
     cmp     bp, 0x2578
-    je      .pam_legacy
+    je      .pam_pcie
     cmp     bp, 0x7030
     je      .pam_legacy
     cmp     bp, 0x7100
@@ -367,7 +380,11 @@ video_option_rom_init:
     je      .pam_core
     cmp     dx, 0x0600
     je      .pam_core
+    cmp     dx, 0x0A00
+    je      .pam_core
     cmp     dx, 0x0C00
+    je      .pam_core
+    cmp     dx, 0x0D00
     je      .pam_core
     cmp     dx, 0x1600
     je      .pam_core
@@ -433,6 +450,133 @@ video_option_rom_init:
     out     dx, ax
 .pam_done:
     pop     edx
+    pop     ebx
+    pop     eax
+    ret
+
+; Lock only the 16 KiB slices actually occupied by an Option ROM of CX 512 B blocks at 0xC0000.
+; AL = PAM attribute (0x11 = read-only). Covers up to 8 x 16 KiB slices (PAM1..PAM4).
+.set_vrom_pam_sized:
+    push    eax
+    push    ebx
+    push    ecx
+    push    edx
+    push    esi
+    mov     bl, al
+    test    cx, cx
+    jz      .svps_done
+    ; slice_count = ceil(cx / 32), clamped to 1..8
+    add     cx, 31
+    shr     cx, 5
+    cmp     cx, 8
+    jbe     .svps_cnt_ok
+    mov     cx, 8
+.svps_cnt_ok:
+    ; Pick PAM1 base register (0x5A legacy, 0x91 PCIe, 0x81 Core)
+    mov     dx, 0x005A
+    cmp     bp, 0x1A30
+    je      .svps_pcie
+    cmp     bp, 0x2570
+    je      .svps_pcie
+    cmp     bp, 0x2578
+    je      .svps_pcie
+    cmp     bp, 0x2580
+    jb      .svps_chk_core
+    cmp     bp, 0x2FFF
+    jbe     .svps_pcie
+.svps_chk_core:
+    mov     ax, bp
+    and     ax, 0xFF00
+    cmp     ax, 0x0100
+    je      .svps_core
+    cmp     ax, 0x0600
+    je      .svps_core
+    cmp     ax, 0x0A00
+    je      .svps_core
+    cmp     ax, 0x0C00
+    je      .svps_core
+    cmp     ax, 0x0D00
+    je      .svps_core
+    cmp     ax, 0x1600
+    je      .svps_core
+    cmp     ax, 0x1900
+    je      .svps_core
+    cmp     ax, 0x3E00
+    je      .svps_core
+    cmp     ax, 0x5900
+    je      .svps_core
+    cmp     ax, 0x9B00
+    je      .svps_core
+    cmp     bp, 0x0122
+    je      .svps_legacy
+    cmp     bp, 0x122D
+    je      .svps_legacy
+    cmp     bp, 0x1237
+    je      .svps_legacy
+    cmp     bp, 0x1250
+    je      .svps_legacy
+    cmp     bp, 0x1130
+    je      .svps_legacy
+    cmp     bp, 0x2530
+    je      .svps_legacy
+    cmp     bp, 0x2540
+    je      .svps_legacy
+    cmp     bp, 0x7030
+    je      .svps_legacy
+    cmp     bp, 0x7100
+    je      .svps_legacy
+    cmp     bp, 0x7120
+    jb      .svps_440
+    cmp     bp, 0x7124
+    jbe     .svps_legacy
+.svps_440:
+    cmp     bp, 0x7180
+    jb      .svps_done
+    cmp     bp, 0x71A2
+    jbe     .svps_legacy
+    jmp     .svps_done
+.svps_core:
+    mov     dx, 0x0081
+    jmp     .svps_legacy
+.svps_pcie:
+    mov     dx, 0x0091
+.svps_legacy:
+    xor     si, si                          ; slice index 0..7
+.svps_loop:
+    cmp     si, cx
+    jae     .svps_done
+    movzx   ebx, dx
+    mov     ax, si
+    shr     ax, 1
+    add     bx, ax
+    push    dx
+    push    bx
+    movzx   eax, bx
+    and     eax, 0xFC
+    or      eax, 0x80000000
+    mov     dx, 0x0CF8
+    out     dx, eax
+    pop     bx
+    and     bx, 3
+    lea     dx, [bx + 0x0CFC]
+    in      al, dx
+    test    si, 1
+    jnz     .svps_hi
+    and     al, 0xF0
+    or      al, 0x01
+    jmp     .svps_wr
+.svps_hi:
+    and     al, 0x0F
+    or      al, 0x10
+.svps_wr:
+    out     dx, al
+    pop     dx
+    inc     si
+    jmp     .svps_loop
+.svps_done:
+    pop     esi
+    pop     edx
+    pop     ecx
     pop     ebx
     pop     eax
     ret

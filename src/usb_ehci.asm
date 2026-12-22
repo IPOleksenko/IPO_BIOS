@@ -54,6 +54,7 @@ ehci_get_ctrl_bar:
 usb_init:
     pushad
     push    es
+    push    fs
 
     xor     ax, ax
     mov     es, ax
@@ -82,6 +83,97 @@ usb_init:
     a32 movzx eax, byte [fs:esi + 0x00]
     add     eax, esi
     mov     [es:SCRATCH_USB_OPREGS], eax
+
+    ; BIOS->OS ownership handoff via HCCPARAMS.EECP (USBLEGSUP ID=1)
+    push    bx
+    push    ecx
+    push    edx
+    push    esi
+    a32 mov eax, [fs:esi + 0x08]            ; HCCPARAMS
+    shr     eax, 8
+    and     eax, 0xFF                       ; EECP offset
+    cmp     eax, 0x40
+    jb      .eh_ho_done
+    mov     bl, [es:SCRATCH_USB_CUR_CTRL]
+    movzx   bx, bl
+    shl     bx, 1
+    push    es
+    mov     cx, EBDA_RSVD_SEG
+    mov     es, cx
+    movzx   esi, word [es:EBDA_EHCI_BDF_OFF + bx]
+    pop     es
+    shl     esi, 8
+    or      esi, 0x80000000
+    mov     bx, 16
+.eh_eecp_loop:
+    cmp     eax, 0xFC
+    ja      .eh_ho_done
+    dec     bx
+    jz      .eh_ho_done
+    mov     edx, eax
+    or      eax, esi
+    call    pci_read_dword
+    cmp     al, 1                           ; USBLEGSUP
+    je      .eh_legsup
+    movzx   eax, ah
+    test    eax, eax
+    jz      .eh_ho_done
+    jmp     .eh_eecp_loop
+.eh_legsup:
+    test    eax, 0x00010000                 ; HC BIOS Owned Semaphore
+    jz      .eh_ho_done
+    mov     ecx, eax
+    or      ecx, 0x01000000                 ; set HC OS Owned Semaphore
+    mov     eax, esi
+    or      eax, edx
+    call    pci_write_dword
+    mov     cx, 50
+.eh_ho_wait:
+    mov     eax, esi
+    or      eax, edx
+    call    pci_read_dword
+    test    eax, 0x00010000
+    jz      .eh_ho_done
+    mov     eax, 10
+    call    ehci_delay_ms
+    loop    .eh_ho_wait
+.eh_ho_done:
+    pop     esi
+    pop     edx
+    pop     ecx
+    pop     bx
+
+    ; Halt and HCRESET controller before programming CONFIGFLAG/USBCMD
+    mov     eax, [es:SCRATCH_USB_OPREGS]
+    a32 mov ecx, [fs:eax + 0x00]
+    and     ecx, ~0x00000031                ; clear RS, PSE, ASE
+    a32 mov [fs:eax + 0x00], ecx
+    push    ecx
+    mov     ecx, 50
+.eh_wait_halt:
+    a32 mov edx, [fs:eax + 0x04]
+    test    edx, 0x00001000                 ; HCHalted
+    jnz     .eh_halted
+    push    eax
+    mov     eax, 1
+    call    ehci_delay_ms
+    pop     eax
+    loop    .eh_wait_halt
+.eh_halted:
+    pop     ecx
+    a32 mov dword [fs:eax + 0x00], 0x00000002 ; HCRESET
+    mov     ecx, 50
+.eh_wait_rst:
+    a32 mov edx, [fs:eax + 0x00]
+    test    edx, 0x00000002
+    jz      .eh_rst_ok
+    push    eax
+    mov     eax, 1
+    call    ehci_delay_ms
+    pop     eax
+    loop    .eh_wait_rst
+.eh_rst_ok:
+    a32 mov dword [fs:eax + 0x08], 0x00000000 ; disable USBINTR
 
     ; Route ports to EHCI (CONFIGFLAG +0x40 = 1) and zero 64-bit segment (+0x10)
     a32 mov dword [fs:eax + 0x40], 0x00000001
@@ -114,8 +206,8 @@ usb_init:
     test    al, 0x01                        ; Current Connect Status
     jz      .next_port
 
-    ; Assert Port Reset (bit 8) while leaving W1C status bits (bits 1, 3, 5) clear
-    and     eax, ~0x002A
+    ; Clear PE (bit 2) and assert Port Reset (bit 8) while leaving W1C bits (1, 3, 5) clear
+    and     eax, ~0x002E
     or      eax, 0x00000100
     a32 mov [fs:edi], eax
 
@@ -127,6 +219,15 @@ usb_init:
     a32 mov [fs:edi], eax
 
     push    ecx
+    mov     ecx, 20
+.wait_pr_clr:
+    a32 mov eax, [fs:edi]
+    test    eax, 0x00000100
+    jz      .pr_clr_ok
+    mov     eax, 1
+    call    ehci_delay_ms
+    loop    .wait_pr_clr
+.pr_clr_ok:
     mov     ecx, 20
 .wait_enable:
     a32 mov eax, [fs:edi]
@@ -224,6 +325,7 @@ usb_init:
     pop     edx
     pop     ebx
     pop     ecx
+    inc     dl                              ; never reuse address after possible SET_ADDRESS
 
 .next_port:
     inc     ebx
@@ -238,12 +340,14 @@ usb_init:
     test    ebp, ebp
     jz      .ehci_none
     mov     byte [es:SCRATCH_EHCI_FOUND_DRV], 1
+    pop     fs
     pop     es
     popad
     clc
     ret
 
 .ehci_none:
+    pop     fs
     pop     es
     popad
     stc
@@ -381,6 +485,7 @@ usb_read_sectors:
     pushad
     push    ds
     push    es
+    push    fs
 
     call    enable_unreal_mode
 
@@ -492,6 +597,7 @@ usb_read_sectors:
     mov     bl, dh
     call    ehci_save_drive_toggles
 .read_bad_ctrl:
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -515,6 +621,7 @@ usb_read_sectors:
 .all_chunks_done:
     mov     bl, dh
     call    ehci_save_drive_toggles
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -607,18 +714,21 @@ ehci_exec_transfer:
     or      eax, 0x00000020
     a32 mov [fs:ebp + 0x00], eax
 
-    mov     ecx, 0x000FFFFF
+    mov     ecx, 0x00FFFFFF
 .poll_qtd:
     mov     esi, EHCI_QTD_ADDR
     a32 mov eax, [fs:esi + 0x08]
     test    al, 0x80
     jz      .qtd_done
+    pause
     dec     ecx
     jnz     .poll_qtd
     jmp     .qtd_err
 
 .qtd_done:
     test    al, 0x78
+    jnz     .qtd_err
+    test    eax, 0x7FFF0000                 ; reject silent short transfer (Total Bytes != 0)
     jnz     .qtd_err
 
     a32 mov eax, [fs:ebp + 0x00]

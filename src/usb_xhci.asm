@@ -135,7 +135,7 @@ xhci_wait_event:
     mov     esi, [es:SCRATCH_XHCI_RUNTIMEREGS]
     add     esi, 0x20                       ; Interrupter 0 base
 
-    mov     ecx, 0x001FFFFF
+    mov     ecx, 0x00FFFFFF
 .ev_poll:
     movzx   edi, byte [es:SCRATCH_XHCI_EVT_DEQ]
     shl     edi, 4
@@ -193,6 +193,7 @@ xhci_wait_event:
     ret
 
 .ev_spin:
+    pause
     dec     ecx
     jnz     .ev_poll
 
@@ -211,10 +212,33 @@ xhci_wait_event:
 xhci_reset_and_start:
     pushad
     push    es
+    push    fs
 
     xor     ax, ax
     mov     es, ax
     call    enable_unreal_mode
+
+    ; Halt previously active xHCI controller before zeroing shared 0x98000..0x9FFFF rings
+    mov     al, [es:SCRATCH_XHCI_CUR_CTRL]
+    cmp     al, 0xFF
+    je      .xr_no_prev
+    cmp     al, bh
+    je      .xr_no_prev
+    mov     ebp, [es:SCRATCH_XHCI_OPREGS]
+    test    ebp, ebp
+    jz      .xr_no_prev
+    a32 mov eax, [fs:ebp + 0x00]
+    and     eax, ~1
+    a32 mov [fs:ebp + 0x00], eax
+    mov     ecx, 0x000FFFFF
+.xr_wait_prev_hch:
+    a32 mov eax, [fs:ebp + 0x04]
+    test    al, 1
+    jnz     .xr_no_prev
+    pause
+    dec     ecx
+    jnz     .xr_wait_prev_hch
+.xr_no_prev:
     call    xhci_get_ctrl_bar
     jc      .xr_fail
 
@@ -332,22 +356,140 @@ xhci_reset_and_start:
     mov     eax, 0x8000
     call    xhci_zero_mem
 
-    ; Set up Scratchpad Buffers if MaxScratchpadBufs > 0 (clamped to 256-slot array in EBDA)
+    ; Set up Scratchpad Buffers for full 10-bit MaxScratchpadBufs (0..1023).
+    ; When N > 2, carve pages (+ dynamic pointer array page(s) when N > 256) from top
+    ; of E820 usable low RAM and insert Type 2 Reserved entry in sorted ascending order.
     movzx   ecx, word [es:SCRATCH_XHCI_SCRATCH_CNT]
     test    ecx, ecx
     jz      .xr_no_scratch
-    cmp     ecx, 256
-    jbe     .xr_sc_max_ok
-    mov     ecx, 256
-.xr_sc_max_ok:
     cmp     ecx, 2
     jbe     .xr_scratch_pool
-    ; Cap to the reserved EBDA scratchpad pool (never carve from E820 Type 1 usable RAM)
-    mov     ecx, 2
+    mov     edx, [es:SCRATCH_XHCI_SCRATCH_EXT]
+    test    edx, edx
+    jz      .xr_carve_ext
+    cmp     cx, [es:SCRATCH_XHCI_SCRATCH_EXT_CNT]
+    jbe     .xr_fill_scratch_ext
+.xr_carve_ext:
+    push    eax
+    push    ebx
+    push    esi
+    push    edi
+    push    es
+    ; total pages = N + (N > 256 ? ceil(N*8 / 4096) : 0)
+    mov     eax, ecx
+    cmp     ecx, 256
+    jbe     .xr_arr_inline
+    mov     edx, ecx
+    shl     edx, 3
+    add     edx, 4095
+    shr     edx, 12
+    add     eax, edx
+.xr_arr_inline:
+    shl     eax, 12                         ; required carved bytes
+    xor     bx, bx
+    mov     es, bx
+    movzx   esi, word [es:SCRATCH_E820_COUNT]
+    cmp     esi, EBDA_E820_MAX_ENTRIES
+    jae     .xr_sc_fail_pop
+    mov     bx, EBDA_RSVD_SEG
+    mov     es, bx
+    mov     edi, EBDA_E820_OFF
+    xor     ebx, ebx
+.xr_find_low:
+    cmp     ebx, esi
+    jae     .xr_sc_fail_pop
+    cmp     dword [es:edi + 16], 1          ; usable
+    jne     .xr_find_next
+    cmp     dword [es:edi + 4], 0           ; < 4 GiB
+    jne     .xr_find_next
+    cmp     dword [es:edi + 0], 0x00100000  ; extended low RAM
+    jne     .xr_find_next
+    cmp     dword [es:edi + 12], 0
+    jne     .xr_find_next
+    mov     edx, [es:edi + 8]
+    push    eax
+    add     eax, 0x00400000                 ; keep >= 4 MiB usable RAM
+    cmp     edx, eax
+    pop     eax
+    jb      .xr_sc_fail_pop
+    sub     edx, eax
+    and     edx, 0xFFFFF000
+    mov     [es:edi + 8], edx               ; shrink usable E820 entry
+    add     edx, 0x00100000                 ; EDX = carved base
+    ; Insert Reserved entry RIGHT AFTER index EBX (keeps E820 sorted ascending!)
+    push    ecx
+    push    esi
+    push    edi
+    mov     ecx, esi
+    sub     ecx, ebx
+    dec     ecx                             ; entries to shift right: esi - (ebx + 1)
+    jz      .xr_e820_shifted
+    imul    esi, esi, 20
+    add     esi, EBDA_E820_OFF
+.xr_shift_loop:
+    push    ecx
+    mov     ecx, 5
+.xr_shift_dw:
+    sub     esi, 4
+    mov     edi, [es:esi]
+    mov     [es:esi + 20], edi
+    loop    .xr_shift_dw
+    pop     ecx
+    loop    .xr_shift_loop
+.xr_e820_shifted:
+    pop     edi
+    pop     esi
+    pop     ecx
+    add     edi, 20
+    mov     dword [es:edi + 0], edx
+    mov     dword [es:edi + 4], 0
+    mov     dword [es:edi + 8], eax
+    mov     dword [es:edi + 12], 0
+    mov     dword [es:edi + 16], 2          ; Reserved
+    xor     bx, bx
+    mov     es, bx
+    inc     word [es:SCRATCH_E820_COUNT]
+    mov     [es:SCRATCH_XHCI_SCRATCH_EXT], edx
+    mov     [es:SCRATCH_XHCI_SCRATCH_EXT_CNT], cx
+    mov     edi, edx
+    call    xhci_zero_mem
+    pop     es
+    pop     edi
+    pop     esi
+    pop     ebx
+    pop     eax
+    jmp     .xr_fill_scratch_ext
+.xr_find_next:
+    add     edi, 20
+    inc     ebx
+    jmp     .xr_find_low
+.xr_sc_fail_pop:
+    pop     es
+    pop     edi
+    pop     esi
+    pop     ebx
+    pop     eax
+    jmp     .xr_fail
 .xr_scratch_pool:
-    mov     edx, XHCI_SCRATCH_POOL_ADDR
-.xr_fill_scratch:
     mov     edi, XHCI_SCRATCH_ARR_ADDR
+    mov     edx, XHCI_SCRATCH_POOL_ADDR
+    jmp     .xr_fill_scratch_common
+.xr_fill_scratch_ext:
+    mov     edx, [es:SCRATCH_XHCI_SCRATCH_EXT]
+    mov     edi, XHCI_SCRATCH_ARR_ADDR
+    cmp     ecx, 256
+    jbe     .xr_fill_scratch_common
+    ; Dynamic pointer array lives at start of carved block; data pages follow it
+    mov     edi, edx
+    push    eax
+    mov     eax, ecx
+    shl     eax, 3
+    add     eax, 4095
+    and     eax, 0xFFFFF000
+    add     edx, eax
+    pop     eax
+.xr_fill_scratch_common:
+    push    edi
     push    ecx
 .xr_sc_loop:
     a32 mov [fs:edi + 0], edx
@@ -357,7 +499,8 @@ xhci_reset_and_start:
     dec     ecx
     jnz     .xr_sc_loop
     pop     ecx
-    a32 mov dword [fs:XHCI_DCBAA_ADDR + 0], XHCI_SCRATCH_ARR_ADDR
+    pop     edi
+    a32 mov [fs:XHCI_DCBAA_ADDR + 0], edi
     a32 mov dword [fs:XHCI_DCBAA_ADDR + 4], 0
 .xr_no_scratch:
 
@@ -410,12 +553,14 @@ xhci_reset_and_start:
     jnz     .xr_wait_run
     jmp     .xr_fail
 .xr_running:
+    pop     fs
     pop     es
     popad
     clc
     ret
 
 .xr_fail:
+    pop     fs
     pop     es
     popad
     stc
@@ -1038,10 +1183,13 @@ xhci_reset_port:
 xhci_init:
     pushad
     push    es
+    push    fs
 
     xor     ax, ax
     mov     es, ax
     mov     byte [es:SCRATCH_XHCI_FOUND_DRV], 0
+    mov     dword [es:SCRATCH_XHCI_SCRATCH_EXT], 0
+    mov     word [es:SCRATCH_XHCI_SCRATCH_EXT_CNT], 0
     cmp     byte [es:SCRATCH_XHCI_COUNT], 0
     je      .xi_none
 
@@ -1124,11 +1272,13 @@ xhci_init:
     test    ebp, ebp
     jz      .xi_none
     mov     byte [es:SCRATCH_XHCI_FOUND_DRV], 1
+    pop     fs
     pop     es
     popad
     clc
     ret
 .xi_none:
+    pop     fs
     pop     es
     popad
     stc
@@ -1146,6 +1296,7 @@ xhci_read_sectors:
     pushad
     push    ds
     push    es
+    push    fs
 
     call    enable_unreal_mode
 
@@ -1193,10 +1344,25 @@ xhci_read_sectors:
 .xr_chunk_loop:
     test    cx, cx
     jz      .xr_all_done
+    ; Keep every single Normal TRB inside one 64 KiB window (xHCI §4.11.2.1).
+    mov     eax, ebp
+    and     eax, 0xFFFF
+    mov     edx, 0x10000
+    sub     edx, eax
+    shr     edx, 9                          ; whole 512 B sectors before 64 KiB boundary
     mov     ax, cx
-    cmp     ax, 8                           ; max 8 sectors (4 KiB) per BOT transfer (avoids 16-bit cx overflow)
-    jbe     .xr_chunk_ok
+    cmp     ax, 8
+    jbe     .xr_chunk_cap8
     mov     ax, 8
+.xr_chunk_cap8:
+    test    dx, dx
+    jz      .xr_chunk_bounce
+    cmp     ax, dx
+    jbe     .xr_chunk_ok
+    mov     ax, dx
+    jmp     .xr_chunk_ok
+.xr_chunk_bounce:
+    mov     ax, 1
 .xr_chunk_ok:
     sub     cx, ax
     push    cx                              ; remaining sectors
@@ -1235,6 +1401,14 @@ xhci_read_sectors:
 
     mov     al, 1
     mov     edx, ebp
+    push    eax
+    mov     eax, ebp
+    and     eax, 0xFFFF
+    cmp     eax, 0xFE00
+    pop     eax
+    jbe     .xr_data_direct
+    mov     edx, IO_SECTOR_BOUNCE_ADDR
+.xr_data_direct:
     push    cx
     shl     cx, 9
     call    xhci_bulk_xfer
@@ -1257,7 +1431,27 @@ xhci_read_sectors:
     jne     .xr_retry_next
     a32 mov al, [fs:XHCI_CSW_ADDR + 12]
     test    al, al
-    jz      .xr_ok
+    jnz     .xr_retry_next
+    ; Copy bounce buffer into caller EBP if straddling 64 KiB boundary
+    mov     eax, ebp
+    and     eax, 0xFFFF
+    cmp     eax, 0xFE00
+    jbe     .xr_ok
+    push    esi
+    push    ecx
+    mov     esi, IO_SECTOR_BOUNCE_ADDR
+    mov     ecx, 128
+.xr_bcopy:
+    a32 mov eax, [fs:esi]
+    a32 mov [fs:ebp], eax
+    add     esi, 4
+    add     ebp, 4
+    dec     ecx
+    jnz     .xr_bcopy
+    sub     ebp, 512
+    pop     ecx
+    pop     esi
+    jmp     .xr_ok
 
 .xr_retry_next:
     mov     si, sp
@@ -1272,6 +1466,7 @@ xhci_read_sectors:
 .xr_fail_pop:
     pop     ebx
 .xr_fail:
+    pop     fs
     pop     es
     pop     ds
     popad
@@ -1292,6 +1487,7 @@ xhci_read_sectors:
     jmp     .xr_chunk_loop
 
 .xr_all_done:
+    pop     fs
     pop     es
     pop     ds
     popad

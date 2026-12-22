@@ -35,9 +35,9 @@ def main():
         print("ERROR: BIOS binary missing 'IPO_BIOS' magic header at offset 0x0000!", file=sys.stderr)
         sys.exit(1)
 
-    max_payload = BANK_SIZE - 16
+    max_payload = BANK_SIZE - 8192  # 56 KiB (aligned with mk/bios.mk)
     if len(fw_code) > max_payload:
-        print(f"ERROR: BIOS code size ({len(fw_code)} bytes) exceeds max 64 KiB bank payload ({max_payload} bytes)!", file=sys.stderr)
+        print(f"ERROR: BIOS code size ({len(fw_code)} bytes) exceeds max 56 KiB bank slot ({max_payload} bytes)!", file=sys.stderr)
         sys.exit(1)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output_rom)), exist_ok=True)
@@ -51,8 +51,8 @@ def main():
         with open(args.boot_firmware, "rb") as f:
             boot_firmware_data = bytearray(f.read())
 
-        if len(boot_firmware_data) < BANK_SIZE:
-            print(f"ERROR: Boot Firmware binary size ({len(boot_firmware_data)} bytes) is smaller than 64 KiB!", file=sys.stderr)
+        if len(boot_firmware_data) < BANK_SIZE or (len(boot_firmware_data) % BANK_SIZE) != 0 or (len(boot_firmware_data) & (len(boot_firmware_data) - 1)) != 0:
+            print(f"ERROR: Boot Firmware binary size ({len(boot_firmware_data)} bytes) must be a power-of-2 multiple of 64 KiB!", file=sys.stderr)
             sys.exit(1)
 
         # Segment F000:0000 maps to the final 64 KiB bank of the ROM chip.

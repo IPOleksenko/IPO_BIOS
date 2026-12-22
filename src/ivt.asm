@@ -87,13 +87,16 @@ ivt_setup:
     mov     word [es:0x0410], 0x4223            ; Equipment word: 80x25 color, mouse, FPU, floppy
     mov     word [es:0x0413], EBDA_RSVD_KB      ; Base RAM = 576 KiB (matches E820 entry 0)
     mov     byte [es:0x0417], 0                 ; Keyboard shift flags
+    mov     byte [es:0x0418], 0                 ; Extended keyboard shift flags
     mov     word [es:0x041A], 0x001E            ; Kbd ring head
     mov     word [es:0x041C], 0x001E            ; Kbd ring tail
+    mov     word [es:0x0460], 0x0607            ; Cursor shape
     mov     dword [es:0x046C], 0                ; Timer ticks
     mov     byte [es:0x0470], 0                 ; Midnight wrap flag
     mov     byte [es:0x0475], 1                 ; Hard disk count
     mov     word [es:0x0480], 0x001E            ; Kbd buffer start
     mov     word [es:0x0482], 0x003E            ; Kbd buffer end
+    mov     byte [es:0x0496], 0                 ; Keyboard E0/E1/R-mod flags
 
     ; PIT channel 0: mode 3 square wave, 18.2 Hz (divisor 0 = 65536)
     mov     al, 0x36
@@ -249,50 +252,120 @@ int1Ah_handler:
     jmp     .exit
 
 .read_rtc_time:
+    push    bx
+    mov     bx, 8
+.rtc_t_retry:
     call    rtc_wait_uip
+    call    .rtc_sample_time                    ; CH=hr, CL=min, DH=sec
+    push    cx
+    push    dx
+    call    .rtc_sample_time
+    pop     ax                                  ; AH=prev sec
+    cmp     ah, dh
+    pop     ax                                  ; AX=prev hr:min
+    jne     .rtc_t_next
+    cmp     ax, cx
+    je      .rtc_t_stable
+.rtc_t_next:
+    dec     bx
+    jnz     .rtc_t_retry
+.rtc_t_stable:
+    mov     al, 0x0B
+    call    rtc_read_cmos
+    mov     bl, al                              ; BL = Status Reg B (bit1=24h, bit2=DM bin)
+    call    rtc_restore_nmi
 
-    ; CH=hour, CL=min, DH=sec (BCD), DL=DST flag
-    mov     al, 0x04
-    out     CMOS_INDEX_PORT, al
-    in      al, CMOS_DATA_PORT
+    ; Handle 12h mode (bit 1 == 0) and binary mode (bit 2 == 1) -> output 24h BCD
+    test    bl, 0x02
+    jnz     .rtc_t_chk_dm
+    mov     al, ch
+    mov     bh, al
+    and     bh, 0x80                            ; BH = PM flag
+    and     al, 0x7F
+    test    bl, 0x04
+    jnz     .rtc_t_12_bin
+    call    rtc_bcd_to_bin
+.rtc_t_12_bin:
+    cmp     al, 12
+    jb      .rtc_t_12_not12
+    xor     al, al                              ; 12 AM -> 0, 12 PM -> 12
+.rtc_t_12_not12:
+    test    bh, bh
+    jz      .rtc_t_12_am
+    add     al, 12
+.rtc_t_12_am:
+    call    rtc_bin_to_bcd
     mov     ch, al
-
-    mov     al, 0x02
-    out     CMOS_INDEX_PORT, al
-    in      al, CMOS_DATA_PORT
+    test    bl, 0x04
+    jz      .rtc_t_done
+    jmp     .rtc_t_conv_ms
+.rtc_t_chk_dm:
+    test    bl, 0x04
+    jz      .rtc_t_done
+    mov     al, ch
+    call    rtc_bin_to_bcd
+    mov     ch, al
+.rtc_t_conv_ms:
+    mov     al, cl
+    call    rtc_bin_to_bcd
     mov     cl, al
-
-    mov     al, 0x00
-    out     CMOS_INDEX_PORT, al
-    in      al, CMOS_DATA_PORT
+    mov     al, dh
+    call    rtc_bin_to_bcd
     mov     dh, al
+.rtc_t_done:
     xor     dl, dl
+    pop     bx
     clc
     jmp     .exit
 
-.read_rtc_date:
-    call    rtc_wait_uip
-
-    ; CH=century, CL=year, DH=month, DL=day (BCD)
-    mov     al, 0x32
-    out     CMOS_INDEX_PORT, al
-    in      al, CMOS_DATA_PORT
+.rtc_sample_time:
+    mov     al, 0x04
+    call    rtc_read_cmos
     mov     ch, al
-
-    mov     al, 0x09
-    out     CMOS_INDEX_PORT, al
-    in      al, CMOS_DATA_PORT
+    mov     al, 0x02
+    call    rtc_read_cmos
     mov     cl, al
-
-    mov     al, 0x08
-    out     CMOS_INDEX_PORT, al
-    in      al, CMOS_DATA_PORT
+    mov     al, 0x00
+    call    rtc_read_cmos
     mov     dh, al
+    ret
 
-    mov     al, 0x07
-    out     CMOS_INDEX_PORT, al
-    in      al, CMOS_DATA_PORT
+.read_rtc_date:
+    push    bx
+    mov     bx, 8
+.rtc_d_retry:
+    call    rtc_wait_uip
+    call    .rtc_sample_date                    ; CH=cent, CL=yr, DH=mon, DL=day
+    push    cx
+    push    dx
+    call    .rtc_sample_date
+    pop     ax
+    cmp     ax, dx
+    pop     ax
+    jne     .rtc_d_next
+    cmp     ax, cx
+    je      .rtc_d_stable
+.rtc_d_next:
+    dec     bx
+    jnz     .rtc_d_retry
+.rtc_d_stable:
+    mov     al, 0x0B
+    call    rtc_read_cmos
+    mov     bl, al
+    call    rtc_restore_nmi
+    test    bl, 0x04                            ; DM=1 -> convert yr/mon/day binary to BCD
+    jz      .rtc_d_done
+    mov     al, cl
+    call    rtc_bin_to_bcd
+    mov     cl, al
+    mov     al, dh
+    call    rtc_bin_to_bcd
+    mov     dh, al
+    mov     al, dl
+    call    rtc_bin_to_bcd
     mov     dl, al
+.rtc_d_done:
+    pop     bx
     clc
 
 .exit:
@@ -307,17 +380,66 @@ int1Ah_handler:
     pop     bp
     iret
 
-; Wait for RTC Update-In-Progress (Reg 0x0A bit 7) to clear
+.rtc_sample_date:
+    mov     al, 0x32
+    call    rtc_read_cmos
+    mov     ch, al
+    mov     al, 0x09
+    call    rtc_read_cmos
+    mov     cl, al
+    mov     al, 0x08
+    call    rtc_read_cmos
+    mov     dh, al
+    mov     al, 0x07
+    call    rtc_read_cmos
+    mov     dl, al
+    ret
+
+; Wait for RTC Update-In-Progress (Reg 0x0A bit 7) to clear (masks NMI bit 7)
 rtc_wait_uip:
     push    cx
     mov     cx, 0xFFFF
 .uip_loop:
     mov     al, 0x0A
-    out     CMOS_INDEX_PORT, al
-    in      al, CMOS_DATA_PORT
+    call    rtc_read_cmos
     test    al, 0x80
     jz      .uip_ready
     loop    .uip_loop
 .uip_ready:
+    pop     cx
+    ret
+
+rtc_read_cmos:
+    or      al, 0x80
+    out     CMOS_INDEX_PORT, al
+    in      al, CMOS_DATA_PORT
+    ret
+
+rtc_restore_nmi:
+    mov     al, 0x0D
+    out     CMOS_INDEX_PORT, al
+    in      al, CMOS_DATA_PORT
+    ret
+
+rtc_bin_to_bcd:
+    push    cx
+    xor     ah, ah
+    mov     cl, 10
+    div     cl                                  ; AL = tens, AH = ones
+    shl     al, 4
+    or      al, ah
+    pop     cx
+    ret
+
+rtc_bcd_to_bin:
+    push    cx
+    mov     ah, al
+    and     al, 0x0F
+    shr     ah, 4
+    mov     cl, ah
+    shl     ah, 3
+    add     ah, cl
+    add     ah, cl                              ; AH = tens * 10
+    add     al, ah
     pop     cx
     ret

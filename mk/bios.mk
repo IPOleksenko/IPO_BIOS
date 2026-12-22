@@ -13,22 +13,9 @@ $(BIOS_PAYLOAD): $(SRCS)
 		exit 1; \
 	fi
 
-ifneq ($(ROM_BIN),)
-.PHONY: $(BIOS_BIN)
-endif
-
-# Build final ROM image for emulation or flash chips
+# Build 256 KiB ROM image
 $(BIOS_BIN): $(BIOS_PAYLOAD) $(TOOLS)/build_rom.py
 	@mkdir -p $(BUILD)
-	@rom_target="$(ROM_BIN)"; \
-	if [ -n "$$rom_target" ]; then \
-		if [ ! -f "$$rom_target" ]; then \
-			echo "ERROR: Boot Firmware image '$$rom_target' not found!" >&2; \
-			exit 1; \
-		fi; \
-		$(PYTHON) $(TOOLS)/build_rom.py $(BIOS_PAYLOAD) $@ --boot-firmware "$$rom_target"; \
-	else \
-		$(PYTHON) $(TOOLS)/build_rom.py $(BIOS_PAYLOAD) $@; \
-	fi
+	$(PYTHON) $(TOOLS)/build_rom.py $(BIOS_PAYLOAD) $@
 
 .PHONY: bios

@@ -54,29 +54,17 @@ make clean
 
 ## 🚀 Emulation & Running (`make run`)
 
-`make run` allows isolated bios execution, custom Boot Firmware integration, and booting operating system storage media:
-
-### 1. Standalone Execution (No arguments)
-Runs bios in QEMU using standalone production binary (`build/bios.bin`):
 ```bash
+# Run IPO_BIOS in QEMU
 make run
-```
 
-### 2. Running with an External Boot Firmware
-Embeds the bios payload into a specified external Boot Firmware image (`BOOT_FIRMWARE`, or aliases `BOOT_FIRMWARE`, `RAMBOOT`, `RAM_BOOT`, `ROM_BOOT`, `ROM_BIN`):
-```bash
+# Run with a separate Boot Firmware image
 make run BOOT_FIRMWARE=path/to/boot_firmware.bin
-```
 
-### 3. Running with an OS Disk Image
-Attaches a raw storage image (`OS` or alias `OS_IMAGE`):
-```bash
+# Run with an OS disk image
 make run OS=path/to/disk.img
-```
 
-### 4. Running with Boot Firmware, Storage Controller, and Secondary Disk
-Builds a ROM embedding the specified Boot Firmware and boots the target OS:
-```bash
+# Run with Boot Firmware and OS disk image
 make run BOOT_FIRMWARE=path/to/boot_firmware.bin OS=path/to/disk.img
 make run OS=path/to/disk.img DRIVE_TYPE=ahci   # SATA AHCI (default: ide)
 make run OS=path/to/disk.img DRIVE_TYPE=usb    # USB EHCI Mass Storage
@@ -84,6 +72,7 @@ make run OS=path/to/disk.img DRIVE_TYPE=usb    # USB EHCI Mass Storage
 
 Additional `make run` variables supported in `mk/config.mk`:
 - `DISK=path/to/secondary.img` (optional secondary IDE disk when `DRIVE_TYPE=ide`; auto-detects `disk.img` beside `OS`)
+- `MACHINE=<type>` (default `pc`)
 - `CPU=<model>` and `MEM=<MiB>` (default `512` MiB; configured in `mk/config.mk`)
 - `QEMU_EXTRA="..."` (extra arguments passed directly to `qemu-system-i386`, e.g., attaching an NVMe controller)
 
@@ -101,8 +90,8 @@ make run AUDIO=none ...   # Disable audio connection
 
 | File | Size | Description |
 | :--- | :--- | :--- |
-| `build/.bin/bios.bin` | <= 32 KiB | Assembled bios payload (begins with 12-byte magic `"IPO_BIOS"`, entry at `+0x0C`). Input artifact for embedding into an external Boot Firmware. |
-| `build/bios.bin` | 256 KiB standalone (`4x 64 KiB` mirrored banks); otherwise supplied Boot Firmware size | Complete bios image for direct QEMU execution (`make run`) or physical flash chip programming. |
+| `build/.bin/bios.bin` | `<= 56 KiB` | Assembled BIOS payload (12-byte magic `"IPO_BIOS"`, entry at `+0x0C`). |
+| `build/bios.bin` | `256 KiB` (`4x 64 KiB` mirrored banks) | Compiled `IPO_BIOS` ROM image for QEMU and flash chips. |
 
 ---
 

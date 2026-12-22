@@ -50,12 +50,8 @@ ASM_FLAGS := -f bin -I$(INC) -I$(SRC)
 
 # Emulation options
 
-# Optional stage-1 ROM image to embed (BOOT_FIRMWARE=/path/to/rom.bin)
-BOOT_FIRMWARE   ?=
-RAMBOOT   ?= $(BOOT_FIRMWARE)
-RAM_BOOT  ?= $(RAMBOOT)
-ROM_BOOT  ?= $(RAM_BOOT)
-ROM_BIN   ?= $(ROM_BOOT)
+# Optional separate Boot Firmware image (BOOT_FIRMWARE=/path/to/boot_firmware.bin)
+BOOT_FIRMWARE ?=
 
 # Optional OS disk image (OS=/path/to/disk.img)
 OS       ?=
@@ -63,8 +59,16 @@ OS_IMAGE ?= $(OS)
 CPU      ?= pentium3
 MEM      ?= 512
 
+# Machine profile
+MACHINE ?= pc
+
 # Base emulator flags
-QEMU_FLAGS := -M pc -cpu $(CPU) -m $(MEM) -bios $(TARGET_BIN) -serial stdio
+ifneq ($(BOOT_FIRMWARE),)
+QEMU_BIOS_OPT := -bios $(BOOT_FIRMWARE) -device loader,file=$(BIOS_PAYLOAD),addr=0xFFFF0000,force-raw=on
+else
+QEMU_BIOS_OPT := -bios $(TARGET_BIN)
+endif
+QEMU_FLAGS := -M $(MACHINE) -cpu $(CPU) -m $(MEM) $(QEMU_BIOS_OPT) -serial stdio
 
 # PC speaker audio backend
 AUDIO ?= pa

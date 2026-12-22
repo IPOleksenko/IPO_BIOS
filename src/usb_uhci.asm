@@ -565,6 +565,10 @@ uhci_read_one_sector:
     jc      .ur_fail
     call    uhci_setup_fl
 
+    call    usb_get_drv_blk_size            ; EAX = 512, 1024, 2048, or 4096
+    cmp     eax, 512
+    ja      .ur_non512
+
     push    es
     push    di
     mov     ax, EBDA_RSVD_SEG
@@ -614,6 +618,108 @@ uhci_read_one_sector:
     popad
     stc
     ret
+
+.ur_non512:
+    call    enable_unreal_mode
+    push    fs
+    push    eax                             ; [sp] = blk_size
+    call    usb_alloc_4k_bounce             ; EAX = 4 KiB bounce phys
+    jc      .ur_n512_fail
+    mov     esi, eax                        ; ESI = bounce phys
+    pop     eax                             ; EAX = blk_size
+    push    es
+    push    di
+    push    eax
+    push    esi
+
+    push    esi
+    call    usb_blk_geom                    ; CL = shift, EDI = slice mask
+    mov     edx, ebx
+    and     edx, edi                        ; EDX = slice_idx
+    shr     ebx, cl                         ; EBX = native LBA
+    pop     esi
+
+    push    edx                             ; save slice_idx
+    push    eax                             ; save blk_size
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    mov     di, UHCI_BOUNCE_OFF
+    xor     eax, eax
+    mov     cx, 8
+    cld
+    rep     stosd
+    pop     eax                             ; EAX = blk_size
+    mov     byte [es:UHCI_BOUNCE_OFF + 14], 10
+    mov     byte [es:UHCI_BOUNCE_OFF + 15], 0x28
+    mov     ecx, ebx
+    bswap   ecx
+    mov     [es:UHCI_BOUNCE_OFF + 17], ecx
+    mov     byte [es:UHCI_BOUNCE_OFF + 23], 1
+
+    ; Send CBW (31 B), read 1 native block (blk_size B) directly into bounce ESI, wait CSW.
+    mov     bp, ax
+    mov     ecx, [es:UV_TAG]
+    inc     ecx
+    jnz     .ur_n512_tag
+    inc     ecx
+.ur_n512_tag:
+    mov     [es:UV_TAG], ecx
+    mov     dword [es:UHCI_BOUNCE_OFF + 0], 0x43425355
+    mov     [es:UHCI_BOUNCE_OFF + 4], ecx
+    movzx   eax, bp
+    mov     [es:UHCI_BOUNCE_OFF + 8], eax
+    mov     byte [es:UHCI_BOUNCE_OFF + 12], 0x80
+    mov     byte [es:UHCI_BOUNCE_OFF + 13], 0
+    mov     ax, 31
+    xor     bl, bl
+    mov     edx, UHCI_BOUNCE_PHYS
+    call    uhci_bulk_xfer
+    jc      .ur_n512_fail_pop
+    mov     ax, bp
+    mov     bl, 1
+    mov     edx, esi
+    call    uhci_bulk_xfer
+    jc      .ur_n512_fail_pop
+    call    uhci_wait_csw
+    jc      .ur_n512_fail_pop
+    call    uhci_save_toggles
+
+    pop     edx                             ; slice_idx
+    pop     esi                             ; bounce phys
+    pop     eax                             ; blk_size
+    pop     di
+    pop     es
+    shl     edx, 9
+    add     esi, edx
+    movzx   edi, di
+    mov     ax, es
+    movzx   eax, ax
+    shl     eax, 4
+    add     edi, eax
+    mov     cx, 128
+.ur_n512_cp:
+    a32 mov eax, [fs:esi]
+    a32 mov [fs:edi], eax
+    add     esi, 4
+    add     edi, 4
+    dec     cx
+    jnz     .ur_n512_cp
+    pop     fs
+    pop     es
+    pop     ds
+    popad
+    clc
+    ret
+.ur_n512_fail_pop:
+    add     sp, 12                          ; slice(4) + bounce(4) + blk_size(4)
+    pop     di
+    pop     es
+    pop     fs
+    jmp     .ur_fail
+.ur_n512_fail:
+    add     sp, 4
+    pop     fs
+    jmp     .ur_fail
 
 uhci_init:
     pushad
@@ -889,15 +995,22 @@ uhci_init:
     call    uhci_wait_csw
     pop     eax
     jc      .ui_next_port
+    call    usb_validate_blk_size
+    jc      .ui_next_port
     cmp     eax, 512
-    jne     .ui_next_port
+    jbe     .ui_rc_ok
+    push    eax
+    call    usb_alloc_4k_bounce
+    pop     eax
+    jc      .ui_next_port
+.ui_rc_ok:
+    mov     ecx, eax                        ; EBDA_DRV_ARG_OFF = logical block size
 
     mov     di, sp
     mov     bx, [ss:di + 0]                 ; saved port bx
     mov     al, DRV_TYPE_USB_UHCI
     mov     ah, bl
     mov     bh, [ss:di + 2]                 ; ctrl idx (saved si low byte)
-    xor     ecx, ecx
     call    register_drive_ex
     jc      .ui_next_port
 

@@ -414,6 +414,10 @@ ohci_read_one_sector:
     call    ohci_load_state
     jc      .or_fail
 
+    call    usb_get_drv_blk_size            ; EAX = 512, 1024, 2048, or 4096
+    cmp     eax, 512
+    ja      .or_non512
+
     push    es
     push    di
     mov     ax, EBDA_RSVD_SEG
@@ -455,6 +459,114 @@ ohci_read_one_sector:
     popad
     stc
     ret
+
+.or_non512:
+    push    eax
+    call    usb_alloc_4k_bounce
+    jc      .or_n512_fail
+    mov     esi, eax                        ; bounce phys
+    pop     eax                             ; blk_size
+    push    es
+    push    di
+    push    eax
+    push    esi
+
+    push    esi
+    call    usb_blk_geom
+    mov     edx, ebx
+    and     edx, edi                        ; slice_idx
+    shr     ebx, cl                         ; native LBA
+    pop     esi
+
+    push    edx
+    push    eax
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    mov     di, OHCI_CBW_OFF
+    xor     eax, eax
+    mov     cx, 8
+    cld
+    rep     stosd
+    pop     eax
+    mov     byte [es:OHCI_CBW_OFF + 14], 10
+    mov     byte [es:OHCI_CBW_OFF + 15], 0x28
+    mov     ecx, ebx
+    bswap   ecx
+    mov     [es:OHCI_CBW_OFF + 17], ecx
+    mov     byte [es:OHCI_CBW_OFF + 23], 1
+
+    mov     bp, ax
+    mov     ecx, [es:OV_TAG]
+    inc     ecx
+    jnz     .or_n512_tag
+    inc     ecx
+.or_n512_tag:
+    mov     [es:OV_TAG], ecx
+    mov     dword [es:OHCI_CBW_OFF + 0], 0x43425355
+    mov     [es:OHCI_CBW_OFF + 4], ecx
+    movzx   eax, bp
+    mov     [es:OHCI_CBW_OFF + 8], eax
+    mov     byte [es:OHCI_CBW_OFF + 12], 0x80
+    mov     byte [es:OHCI_CBW_OFF + 13], 0
+    mov     eax, OHCI_CBW_PHYS
+    mov     dx, 31
+    xor     bl, bl
+    call    ohci_bulk_td
+    jc      .or_n512_fail_pop
+    mov     eax, esi
+    mov     dx, bp
+    mov     bl, 1
+    call    ohci_bulk_td
+    jc      .or_n512_fail_pop
+    mov     dword [es:OHCI_CSW_OFF + 0], 0
+    mov     eax, OHCI_CSW_PHYS
+    mov     dx, 13
+    mov     bl, 1
+    call    ohci_bulk_td
+    jc      .or_n512_fail_pop
+    cmp     dword [es:OHCI_CSW_OFF + 0], 0x53425355
+    jne     .or_n512_fail_pop
+    mov     eax, [es:OV_TAG]
+    cmp     [es:OHCI_CSW_OFF + 4], eax
+    jne     .or_n512_fail_pop
+    cmp     byte [es:OHCI_CSW_OFF + 12], 0
+    jne     .or_n512_fail_pop
+    call    ohci_save_toggles
+
+    pop     edx                             ; slice_idx
+    pop     esi                             ; bounce phys
+    pop     eax                             ; blk_size
+    pop     di
+    pop     es
+    shl     edx, 9
+    add     esi, edx
+    movzx   edi, di
+    mov     ax, es
+    movzx   eax, ax
+    shl     eax, 4
+    add     edi, eax
+    mov     cx, 128
+.or_n512_cp:
+    a32 mov eax, [fs:esi]
+    a32 mov [fs:edi], eax
+    add     esi, 4
+    add     edi, 4
+    dec     cx
+    jnz     .or_n512_cp
+    pop     fs
+    pop     es
+    pop     ds
+    popad
+    clc
+    ret
+.or_n512_fail_pop:
+    add     sp, 12
+    pop     di
+    pop     es
+    jmp     .or_fail
+.or_n512_fail:
+    add     sp, 4
+    jmp     .or_fail
 
 ohci_init:
     pushad
@@ -744,15 +856,22 @@ ohci_init:
     jc      .oi_next_port
     mov     eax, [es:OHCI_BOUNCE_OFF + 4]
     bswap   eax
+    call    usb_validate_blk_size
+    jc      .oi_next_port
     cmp     eax, 512
-    jne     .oi_next_port
+    jbe     .oi_rc_ok
+    push    eax
+    call    usb_alloc_4k_bounce
+    pop     eax
+    jc      .oi_next_port
+.oi_rc_ok:
+    mov     ecx, eax                        ; EBDA_DRV_ARG_OFF = logical block size
 
     mov     di, sp
     mov     bx, [ss:di + 0]
     mov     al, DRV_TYPE_USB_OHCI
     mov     ah, bl
     mov     bh, [ss:di + 2]
-    xor     ecx, ecx
     call    register_drive_ex
     jc      .oi_next_port
 

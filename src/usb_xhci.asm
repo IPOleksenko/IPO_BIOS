@@ -553,6 +553,33 @@ xhci_reset_and_start:
     jnz     .xr_wait_run
     jmp     .xr_fail
 .xr_running:
+    ; Ensure Port Power (PORTSC.PP bit 9) is enabled on all root hub ports (required by Bochs uPD720202 & PPC=1 hardware)
+    movzx   ecx, byte [es:SCRATCH_XHCI_MAX_PORTS]
+    xor     ebx, ebx
+    xor     dl, dl                          ; DL = 1 if any port needed power-on
+.xr_pwr_loop:
+    cmp     ebx, ecx
+    jae     .xr_pwr_done
+    mov     edi, ebx
+    shl     edi, 4
+    add     edi, ebp
+    add     edi, 0x400
+    a32 mov eax, [fs:edi]
+    test    eax, 0x00000200                 ; PP already set?
+    jnz     .xr_pwr_next
+    and     eax, 0x0E000E00                 ; preserve RO/RsvdZ, do not W1C change bits
+    or      eax, 0x00000200                 ; PP = 1
+    a32 mov [fs:edi], eax
+    mov     dl, 1
+.xr_pwr_next:
+    inc     ebx
+    jmp     .xr_pwr_loop
+.xr_pwr_done:
+    test    dl, dl
+    jz      .xr_pwr_ready
+    mov     eax, 20                         ; allow powered ports to debounce CCS
+    call    ehci_delay_ms
+.xr_pwr_ready:
     pop     fs
     pop     es
     popad
@@ -1118,6 +1145,76 @@ xhci_test_unit_ready:
     popad
     ret
 
+; Issue SCSI READ CAPACITY(10) (0x25) over xHCI BOT.
+; Returns CF=0, EAX=logical block size (512/1024/2048/4096).
+xhci_read_capacity:
+    push    ebx
+    push    ecx
+    push    edx
+    push    esi
+    push    di
+    mov     di, USB_TUR_RETRIES
+.xrc_loop:
+    mov     esi, XHCI_CBW_ADDR
+    a32 mov dword [fs:esi + 0x00], 0x43425355
+    a32 mov dword [fs:esi + 0x04], 3
+    a32 mov dword [fs:esi + 0x08], 8
+    a32 mov byte  [fs:esi + 0x0C], 0x80
+    a32 mov byte  [fs:esi + 0x0D], 0
+    a32 mov byte  [fs:esi + 0x0E], 10
+    a32 mov byte  [fs:esi + 0x0F], 0x25
+    a32 mov dword [fs:esi + 0x10], 0
+    a32 mov dword [fs:esi + 0x14], 0
+    a32 mov word  [fs:esi + 0x18], 0
+
+    xor     al, al
+    mov     edx, XHCI_CBW_ADDR
+    mov     cx, 31
+    call    xhci_bulk_xfer
+    jc      .xrc_retry
+
+    mov     al, 1
+    mov     edx, XHCI_DATA_BUF_ADDR
+    mov     cx, 8
+    call    xhci_bulk_xfer
+    jc      .xrc_retry
+
+    mov     al, 1
+    mov     edx, XHCI_CSW_ADDR
+    mov     cx, 13
+    call    xhci_bulk_xfer
+    jc      .xrc_retry
+
+    a32 mov al, [fs:XHCI_CSW_ADDR + 12]
+    test    al, al
+    jnz     .xrc_retry
+    a32 mov eax, [fs:XHCI_DATA_BUF_ADDR + 4]
+    bswap   eax
+    call    usb_validate_blk_size
+    jnc     .xrc_ok
+    jmp     .xrc_fail
+.xrc_retry:
+    mov     eax, 10
+    call    ehci_delay_ms
+    dec     di
+    jnz     .xrc_loop
+.xrc_fail:
+    pop     di
+    pop     esi
+    pop     edx
+    pop     ecx
+    pop     ebx
+    stc
+    ret
+.xrc_ok:
+    pop     di
+    pop     esi
+    pop     edx
+    pop     ecx
+    pop     ebx
+    clc
+    ret
+
 ; Reset port BL (1-based) on active xHCI controller. Returns CF=0, BH=speed ID if enabled.
 xhci_reset_port:
     push    eax
@@ -1215,12 +1312,21 @@ xhci_init:
     pop     bx
     jc      .xi_next_port
 
-    ; Register discovered xHCI BOT drive in INT 13h (BH=ctrl_idx, AH=port_id)
+    ; Register discovered xHCI BOT drive in INT 13h (BH=ctrl_idx, AH=port_id, ECX=blk_size)
     push    ecx
     push    edx
+    call    xhci_read_capacity
+    jc      .xi_next_port_rc_fail
+    cmp     eax, 512
+    jbe     .xi_rc_ok
+    push    eax
+    call    usb_alloc_4k_bounce
+    pop     eax
+    jc      .xi_next_port_rc_fail
+.xi_rc_ok:
+    mov     ecx, eax
     mov     al, DRV_TYPE_USB_XHCI
     mov     ah, bl
-    xor     ecx, ecx
     call    register_drive_ex
     jc      .xi_full
     ; Store per-drive metadata: [0]=ctrl, [1]=port_id, [2]=in_dci, [3]=out_dci, [4..5]=mps_in, [6..7]=mps_out
@@ -1257,6 +1363,11 @@ xhci_init:
     pop     edx
     pop     ecx
     jmp     .xi_done
+
+.xi_next_port_rc_fail:
+    pop     edx
+    pop     ecx
+    jmp     .xi_next_port
 
 .xi_next_port_pop:
     pop     bx
@@ -1313,6 +1424,7 @@ xhci_read_sectors:
     ; Load target port & ctrl from EBDA_DRV_STATE_OFF + slot * 8 (preserve EBX=LBA32!)
     push    ebx
     movzx   si, dh
+    push    dx                              ; save DH=drv_slot on stack
     shl     si, 3
     add     si, EBDA_DRV_STATE_OFF
     mov     ax, EBDA_RSVD_SEG
@@ -1338,7 +1450,12 @@ xhci_read_sectors:
     call    xhci_enum_port
     jc      .xr_inval_fail_pop
 .xr_ready_pop:
+    pop     dx                              ; restore DH=drv_slot
     pop     ebx
+
+    call    usb_get_drv_blk_size            ; EAX = 512, 1024, 2048, or 4096
+    cmp     eax, 512
+    ja      .xr_non512_start
 
 .xr_ready:
 .xr_chunk_loop:
@@ -1464,6 +1581,7 @@ xhci_read_sectors:
     mov     byte [ds:SCRATCH_XHCI_CUR_CTRL], 0xFF
     mov     byte [ds:SCRATCH_XHCI_PORT_ID], 0
 .xr_fail_pop:
+    pop     dx
     pop     ebx
 .xr_fail:
     pop     fs
@@ -1494,3 +1612,132 @@ xhci_read_sectors:
     xor     ah, ah
     clc
     ret
+
+.xr_non512_start:
+    push    ax                              ; save blk_size
+    call    usb_alloc_4k_bounce             ; EAX = 4 KiB bounce phys addr
+    jc      .xr_n512_fail_hdr
+    mov     edi, eax
+    pop     ax
+    push    edi                             ; [sp+2] = bounce
+    push    ax                              ; [sp]   = blk_size
+.xr_n512_loop:
+    test    cx, cx
+    jz      .xr_n512_done
+    pop     ax
+    pop     edi
+    push    edi
+    push    ax
+    push    cx                              ; remaining 512B sectors
+    push    ebp                             ; dst phys
+    push    ebx                             ; cur 512B LBA
+
+    movzx   eax, ax
+    push    eax
+    push    edi
+    call    usb_blk_geom
+    mov     esi, ebx
+    and     esi, edi                        ; slice_idx
+    shr     ebx, cl                         ; native LBA
+    pop     edi
+    pop     eax
+
+    push    esi
+    push    word USB_READ_RETRIES
+.xr_n512_retry:
+    push    eax
+    mov     esi, XHCI_CBW_ADDR
+    a32 mov dword [fs:esi + 0x00], 0x43425355
+    a32 mov dword [fs:esi + 0x04], 1
+    a32 mov [fs:esi + 0x08], eax
+    a32 mov byte  [fs:esi + 0x0C], 0x80
+    a32 mov byte  [fs:esi + 0x0D], 0
+    a32 mov byte  [fs:esi + 0x0E], 10
+    a32 mov byte  [fs:esi + 0x0F], 0x28
+    a32 mov byte  [fs:esi + 0x10], 0
+    bswap   ebx
+    a32 mov [fs:esi + 0x11], ebx
+    bswap   ebx
+    a32 mov byte  [fs:esi + 0x15], 0
+    a32 mov word  [fs:esi + 0x16], 0x0100   ; 1 native block (BE)
+    a32 mov byte  [fs:esi + 0x18], 0
+
+    xor     al, al
+    mov     edx, XHCI_CBW_ADDR
+    mov     cx, 31
+    call    xhci_bulk_xfer
+    pop     eax
+    jc      .xr_n512_rnext
+
+    push    eax
+    mov     cx, ax
+    mov     al, 1
+    mov     edx, edi
+    call    xhci_bulk_xfer
+    pop     eax
+    jc      .xr_n512_rnext
+
+    push    eax
+    mov     al, 1
+    mov     edx, XHCI_CSW_ADDR
+    mov     cx, 13
+    call    xhci_bulk_xfer
+    pop     eax
+    jc      .xr_n512_rnext
+
+    a32 mov edx, [fs:XHCI_CSW_ADDR + 0]
+    cmp     edx, 0x53425355
+    jne     .xr_n512_rnext
+    a32 mov edx, [fs:XHCI_CSW_ADDR + 4]
+    cmp     edx, 1
+    jne     .xr_n512_rnext
+    a32 mov dl, [fs:XHCI_CSW_ADDR + 12]
+    test    dl, dl
+    jz      .xr_n512_blk_ok
+.xr_n512_rnext:
+    mov     si, sp
+    dec     word [ss:si]
+    jnz     .xr_n512_retry
+    add     sp, 22
+    jmp     .xr_fail
+
+.xr_n512_blk_ok:
+    add     sp, 2
+    pop     esi
+    pop     ebx
+    pop     ebp
+    pop     cx
+
+    shr     eax, 9
+    sub     eax, esi
+    movzx   edx, cx
+    cmp     eax, edx
+    jbe     .xr_n512_cnt_ok
+    mov     eax, edx
+.xr_n512_cnt_ok:
+    push    ax
+    push    ebx
+    shl     esi, 9
+    add     esi, edi
+    mov     edx, eax
+    shl     edx, 7
+.xr_n512_cp:
+    a32 mov ebx, [fs:esi]
+    a32 mov [fs:ebp], ebx
+    add     esi, 4
+    add     ebp, 4
+    dec     edx
+    jnz     .xr_n512_cp
+    pop     ebx
+    pop     ax
+    movzx   esi, ax
+    add     ebx, esi
+    sub     cx, si
+    jmp     .xr_n512_loop
+
+.xr_n512_done:
+    add     sp, 6
+    jmp     .xr_all_done
+.xr_n512_fail_hdr:
+    add     sp, 2
+    jmp     .xr_fail

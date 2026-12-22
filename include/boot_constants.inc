@@ -213,6 +213,8 @@ DRV_TYPE_SATA_ATAPI      equ 0x05
 DRV_TYPE_USB_XHCI        equ 0x06
 DRV_TYPE_USB_UHCI        equ 0x07
 DRV_TYPE_USB_OHCI        equ 0x08
+DRV_TYPE_VIRTIO_BLK      equ 0x09
+DRV_TYPE_VIRTIO_MMIO     equ 0x0A
 
 ; Architectural / protocol bounds
 XAPIC_MAX_ID             equ 254    ; xAPIC 8-bit IDs 0..254 (0xFF reserved broadcast)
@@ -244,6 +246,9 @@ EBDA_UV_OFF              equ 0x3C40     ; 64 B  @ 0x93C40..0x93C7F (UHCI mutable
 EBDA_OV_OFF              equ 0x3C80     ; 64 B  @ 0x93C80..0x93CBF (OHCI mutable state)
 EBDA_UHCI_BARS_OFF       equ 0x3CC0     ; 256 B @ 0x93CC0..0x93DBF (128 x word I/O base)
 EBDA_OHCI_BARS_OFF       equ 0x3DC0     ; 512 B @ 0x93DC0..0x93FBF (128 x dword MMIO base)
+EBDA_USB_4K_BOUNCE_OFF   equ 0x3FC0     ; 4 B   @ 0x93FC0..0x93FC3 (E820-carved 4 KiB bounce for >512B USB disks)
+EBDA_VBLK_STATE_OFF      equ 0x3FC4     ; 32 B  @ 0x93FC4..0x93FE3 (shared virtio-blk-pci ring/active state)
+EBDA_VMMIO_STATE_OFF     equ 0x3FE4     ; 20 B  @ 0x93FE4..0x93FF7 (virtio-mmio active state)
 
 NVME_ADMIN_SQ_ADDR       equ 0x00094000 ; 4 KiB
 NVME_ADMIN_CQ_ADDR       equ 0x00095000 ; 4 KiB

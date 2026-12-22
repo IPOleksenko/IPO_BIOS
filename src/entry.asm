@@ -128,6 +128,11 @@ bios_entry:
     call    fw_log
 
 .check_usb_storage:
+    push    es
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    mov     dword [es:EBDA_USB_4K_BOUNCE_OFF], 0
+    pop     es
     call    usb_init
     jc      .check_xhci_storage
     mov     si, msg_usb_ready
@@ -147,8 +152,20 @@ bios_entry:
 
 .check_ohci_storage:
     call    ohci_init
-    jc      .storage_init_done
+    jc      .check_vblk_storage
     mov     si, msg_ohci_ready
+    call    fw_log
+
+.check_vblk_storage:
+    call    vblk_init
+    jc      .check_vmmio_storage
+    mov     si, msg_vblk_ready
+    call    fw_log
+
+.check_vmmio_storage:
+    call    vmmio_init
+    jc      .storage_init_done
+    mov     si, msg_vmmio_ready
     call    fw_log
 
 .storage_init_done:
@@ -442,6 +459,8 @@ fw_log_dec:
 %include "usb_xhci.asm"
 %include "usb_uhci.asm"
 %include "usb_ohci.asm"
+%include "virtio_blk.asm"
+%include "virtio_mmio.asm"
 %include "ivt.asm"
 %include "acpi.asm"
 %include "int10.asm"
@@ -468,5 +487,7 @@ msg_usb_ready   db "[IPO_BIOS] USB EHCI Mass Storage active (USB drive(s) regist
 msg_xhci_ready  db "[IPO_BIOS] USB xHCI Mass Storage active (USB drive(s) registered)", 10, 0
 msg_uhci_ready  db "[IPO_BIOS] USB UHCI Mass Storage active (USB drive(s) registered)", 10, 0
 msg_ohci_ready  db "[IPO_BIOS] USB OHCI Mass Storage active (USB drive(s) registered)", 10, 0
+msg_vblk_ready  db "[IPO_BIOS] VirtIO-Blk PCI controller active (VirtIO drive(s) registered)", 10, 0
+msg_vmmio_ready db "[IPO_BIOS] VirtIO-MMIO block controller active (VirtIO drive(s) registered)", 10, 0
 msg_fw_16bit    db "[IPO_BIOS] 16-bit CPU mode active. Reading MBR via 16-bit ATA PIO...", 10, 0
 msg_fw_16bit_halt db "[IPO_BIOS] No bootable 16-bit MBR found. System halted.", 10, 0

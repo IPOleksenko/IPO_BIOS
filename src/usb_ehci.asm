@@ -4,6 +4,157 @@
 
 BITS 16
 
+; Shared USB helpers (used by EHCI, xHCI, UHCI, OHCI)
+; Validate logical block size in EAX (accepts 512, 1024, 2048, or 4096). Returns CF=0 if valid.
+usb_validate_blk_size:
+    cmp     eax, 512
+    je      .vbs_ok
+    cmp     eax, 1024
+    je      .vbs_ok
+    cmp     eax, 2048
+    je      .vbs_ok
+    cmp     eax, 4096
+    je      .vbs_ok
+    stc
+    ret
+.vbs_ok:
+    clc
+    ret
+
+; Compute shift CL and slice mask EDI for native block size EAX (1024/2048/4096).
+usb_blk_geom:
+    mov     edi, eax
+    shr     edi, 9
+    dec     edi                             ; 1, 3, or 7
+    mov     cl, 1
+    cmp     edi, 1
+    je      .ubg_ok
+    mov     cl, 2
+    cmp     edi, 3
+    je      .ubg_ok
+    mov     cl, 3
+.ubg_ok:
+    ret
+
+; Read per-drive logical block size for slot DH (0..127) into EAX (0 -> 512).
+usb_get_drv_blk_size:
+    push    es
+    push    bx
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    movzx   bx, dh
+    shl     bx, 2
+    mov     eax, [es:EBDA_DRV_ARG_OFF + bx]
+    test    eax, eax
+    jnz     .ugb_ok
+    mov     eax, 512
+.ugb_ok:
+    pop     bx
+    pop     es
+    ret
+
+; Ensure a 4 KiB-aligned Reserved bounce page exists (carved once from E820 usable low RAM during *_init).
+; Returns CF=0, EAX=phys addr on success.
+usb_alloc_4k_bounce:
+    push    ebx
+    push    ecx
+    push    edx
+    push    esi
+    push    edi
+    push    es
+
+    mov     ax, EBDA_RSVD_SEG
+    mov     es, ax
+    mov     eax, [es:EBDA_USB_4K_BOUNCE_OFF]
+    test    eax, eax
+    jnz     .uab_ok
+
+    xor     bx, bx
+    mov     es, bx
+    movzx   esi, word [es:SCRATCH_E820_COUNT]
+    cmp     esi, EBDA_E820_MAX_ENTRIES
+    jae     .uab_fail
+
+    mov     bx, EBDA_RSVD_SEG
+    mov     es, bx
+    mov     edi, EBDA_E820_OFF
+    xor     ebx, ebx
+.uab_scan:
+    cmp     ebx, esi
+    jae     .uab_fail
+    cmp     dword [es:edi + 16], 1          ; usable
+    jne     .uab_next
+    cmp     dword [es:edi + 4], 0           ; < 4 GiB
+    jne     .uab_next
+    cmp     dword [es:edi + 0], 0x00100000  ; extended low RAM
+    jne     .uab_next
+    cmp     dword [es:edi + 12], 0
+    jne     .uab_next
+    mov     edx, [es:edi + 8]
+    cmp     edx, 0x00401000                 ; keep >= 4 MiB usable RAM
+    jb      .uab_fail
+    sub     edx, 4096
+    and     edx, 0xFFFFF000
+    mov     [es:edi + 8], edx
+    add     edx, 0x00100000                 ; EDX = carved 4 KiB page
+    ; Shift subsequent E820 entries right by 1 slot to insert Type 2 Reserved ascending
+    push    esi
+    push    edi
+    push    edx
+    mov     ecx, esi
+    sub     ecx, ebx
+    dec     ecx
+    jz      .uab_shifted
+    imul    esi, esi, 20
+    add     esi, EBDA_E820_OFF
+.uab_shift_loop:
+    push    ecx
+    mov     ecx, 5
+.uab_shift_dw:
+    sub     esi, 4
+    mov     eax, [es:esi]
+    mov     [es:esi + 20], eax
+    loop    .uab_shift_dw
+    pop     ecx
+    loop    .uab_shift_loop
+.uab_shifted:
+    pop     edx
+    pop     edi
+    pop     esi
+    add     edi, 20
+    mov     dword [es:edi + 0], edx
+    mov     dword [es:edi + 4], 0
+    mov     dword [es:edi + 8], 4096
+    mov     dword [es:edi + 12], 0
+    mov     dword [es:edi + 16], 2          ; Reserved
+    mov     [es:EBDA_USB_4K_BOUNCE_OFF], edx
+    xor     bx, bx
+    mov     es, bx
+    inc     word [es:SCRATCH_E820_COUNT]
+    mov     eax, edx
+.uab_ok:
+    pop     es
+    pop     edi
+    pop     esi
+    pop     edx
+    pop     ecx
+    pop     ebx
+    clc
+    ret
+.uab_next:
+    add     edi, 20
+    inc     ebx
+    jmp     .uab_scan
+.uab_fail:
+    pop     es
+    pop     edi
+    pop     esi
+    pop     edx
+    pop     ecx
+    pop     ebx
+    stc
+    ret
+
 ; Hardware-paced millisecond delay via PIT Channel 2 Mode 0 (1,193,182 Hz, 1193 ticks/ms).
 ; Reuses acpi_delay_pit2_counts (does not disturb PIT Ch0 or enable PC speaker).
 ehci_delay_ms:
@@ -261,7 +412,15 @@ usb_init:
     jc      .enum_fail_pop
 
     call    usb_test_unit_ready
-
+    call    ehci_read_capacity
+    jc      .enum_fail_pop
+    cmp     eax, 512
+    jbe     .eh_rc_ok
+    push    eax
+    call    usb_alloc_4k_bounce
+    pop     eax
+    jc      .enum_fail_pop
+.eh_rc_ok:
     pop     edx
     pop     ebx
     pop     ecx
@@ -270,10 +429,10 @@ usb_init:
     push    ecx
     push    edx
     push    ebx
+    mov     ecx, eax                        ; EBDA_DRV_ARG_OFF = logical block size (512/1024/2048/4096)
     mov     al, DRV_TYPE_USB_BOT
     mov     ah, bl                          ; port#
     mov     bh, [es:SCRATCH_USB_CUR_CTRL]   ; restore controller index (EBX holds port#)
-    xor     ecx, ecx
     call    register_drive_ex
     pop     ebx
     jc      .reg_usb_full
@@ -479,6 +638,87 @@ usb_test_unit_ready:
     popad
     ret
 
+; Issue SCSI READ CAPACITY(10) (0x25) over EHCI BOT.
+; Returns CF=0, EAX=logical block size (512/1024/2048/4096).
+ehci_read_capacity:
+    push    ebx
+    push    ecx
+    push    edx
+    push    esi
+    push    di
+    push    es
+    xor     ax, ax
+    mov     es, ax
+    mov     di, USB_TUR_RETRIES
+.erc_loop:
+    mov     esi, EHCI_CBW_ADDR
+    a32 mov dword [fs:esi + 0x00], 0x43425355
+    a32 mov dword [fs:esi + 0x04], 0x00000003
+    a32 mov dword [fs:esi + 0x08], 8
+    a32 mov byte  [fs:esi + 0x0C], 0x80
+    a32 mov byte  [fs:esi + 0x0D], 0
+    a32 mov byte  [fs:esi + 0x0E], 10
+    a32 mov byte  [fs:esi + 0x0F], 0x25
+    a32 mov dword [fs:esi + 0x10], 0
+    a32 mov dword [fs:esi + 0x14], 0
+    a32 mov word  [fs:esi + 0x18], 0
+
+    mov     al, 0
+    mov     cx, 31
+    mov     edx, EHCI_CBW_ADDR
+    mov     bl, [es:SCRATCH_USB_EP_OUT]
+    call    ehci_exec_transfer
+    jc      .erc_retry
+
+    mov     al, 1
+    mov     cx, 8
+    mov     edx, EHCI_CSW_ADDR
+    mov     bl, [es:SCRATCH_USB_EP_IN]
+    call    ehci_exec_transfer
+    jc      .erc_retry
+
+    a32 mov eax, [fs:EHCI_CSW_ADDR + 4]
+    bswap   eax
+    push    eax
+
+    mov     al, 1
+    mov     cx, 13
+    mov     edx, EHCI_CSW_ADDR
+    mov     bl, [es:SCRATCH_USB_EP_IN]
+    call    ehci_exec_transfer
+    pop     eax
+    jc      .erc_retry
+
+    a32 mov dl, byte [fs:EHCI_CSW_ADDR + 12]
+    test    dl, dl
+    jnz     .erc_retry
+    call    usb_validate_blk_size
+    jnc     .erc_ok
+    jmp     .erc_fail
+.erc_retry:
+    mov     eax, 10
+    call    ehci_delay_ms
+    dec     di
+    jnz     .erc_loop
+.erc_fail:
+    pop     es
+    pop     di
+    pop     esi
+    pop     edx
+    pop     ecx
+    pop     ebx
+    stc
+    ret
+.erc_ok:
+    pop     es
+    pop     di
+    pop     esi
+    pop     edx
+    pop     ecx
+    pop     ebx
+    clc
+    ret
+
 ; Read sectors using SCSI READ(10) over EHCI BOT.
 ; Inputs: EBX=LBA, CX=count (1..128), ES:DI=dst buffer, DL=ctrl_idx, DH=drv_slot(0..127).
 usb_read_sectors:
@@ -507,6 +747,10 @@ usb_read_sectors:
 
     xor     ax, ax
     mov     es, ax
+
+    call    usb_get_drv_blk_size            ; EAX = 512, 1024, 2048, or 4096
+    cmp     eax, 512
+    ja      .eh_non512_start
 
 .chunk_loop:
     test    cx, cx
@@ -628,6 +872,146 @@ usb_read_sectors:
     xor     ah, ah
     clc
     ret
+
+.eh_non512_start:
+    ; EAX = 1024, 2048, or 4096. Read 1 native block into E820-carved 4 KiB bounce, copy slice(s).
+    push    dx                              ; save DH=slot, DL=ctrl
+    push    ax                              ; save blk_size
+    call    usb_alloc_4k_bounce             ; EAX = 4 KiB bounce phys addr
+    jc      .eh_n512_fail_hdr
+    mov     edi, eax                        ; EDI = bounce phys addr
+    pop     ax
+    movzx   eax, ax
+    push    edi                             ; [sp+2] = bounce
+    push    ax                              ; [sp]   = blk_size
+.eh_n512_loop:
+    test    cx, cx
+    jz      .eh_n512_done
+    pop     ax
+    pop     edi
+    push    edi
+    push    ax
+    push    cx                              ; save remaining 512B sectors
+    push    ebp                             ; save dst phys
+    push    ebx                             ; save cur 512B LBA
+
+    movzx   eax, ax                         ; EAX = blk_size
+    push    eax                             ; [sp] = blk_size
+    push    edi                             ; save bounce
+    call    usb_blk_geom                    ; CL = shift (1/2/3), EDI = slice mask (1/3/7)
+    mov     esi, ebx
+    and     esi, edi                        ; ESI = slice_idx
+    shr     ebx, cl                         ; EBX = native LBA
+    pop     edi                             ; EDI = bounce
+    pop     eax                             ; EAX = blk_size
+
+    push    esi                             ; save slice_idx
+    push    word USB_READ_RETRIES
+.eh_n512_retry:
+    push    eax
+    mov     esi, EHCI_CBW_ADDR
+    a32 mov dword [fs:esi + 0x00], 0x43425355
+    a32 mov dword [fs:esi + 0x04], 0x00000001
+    a32 mov [fs:esi + 0x08], eax
+    a32 mov byte  [fs:esi + 0x0C], 0x80
+    a32 mov byte  [fs:esi + 0x0D], 0
+    a32 mov byte  [fs:esi + 0x0E], 10
+    a32 mov byte  [fs:esi + 0x0F], 0x28
+    a32 mov byte  [fs:esi + 0x10], 0
+    bswap   ebx
+    a32 mov [fs:esi + 0x11], ebx
+    bswap   ebx
+    a32 mov byte  [fs:esi + 0x15], 0
+    a32 mov word  [fs:esi + 0x16], 0x0100   ; transfer length = 1 native block (BE)
+    a32 mov byte  [fs:esi + 0x18], 0
+
+    mov     al, 0
+    mov     cx, 31
+    mov     edx, EHCI_CBW_ADDR
+    mov     bl, [es:SCRATCH_USB_EP_OUT]
+    call    ehci_exec_transfer
+    pop     eax
+    jc      .eh_n512_rnext
+
+    push    eax
+    mov     cx, ax
+    mov     al, 1
+    mov     edx, edi
+    mov     bl, [es:SCRATCH_USB_EP_IN]
+    call    ehci_exec_transfer
+    pop     eax
+    jc      .eh_n512_rnext
+
+    push    eax
+    mov     al, 1
+    mov     cx, 13
+    mov     edx, EHCI_CSW_ADDR
+    mov     bl, [es:SCRATCH_USB_EP_IN]
+    call    ehci_exec_transfer
+    pop     eax
+    jc      .eh_n512_rnext
+
+    a32 mov edx, [fs:EHCI_CSW_ADDR + 0]
+    cmp     edx, 0x53425355
+    jne     .eh_n512_rnext
+    a32 mov edx, [fs:EHCI_CSW_ADDR + 4]
+    cmp     edx, 0x00000001
+    jne     .eh_n512_rnext
+    a32 mov dl, byte [fs:EHCI_CSW_ADDR + 12]
+    test    dl, dl
+    jz      .eh_n512_blk_ok
+.eh_n512_rnext:
+    mov     si, sp
+    dec     word [ss:si]
+    jnz     .eh_n512_retry
+    add     sp, 18                          ; retry(2) + slice(4) + ebx(4) + ebp(4) + cx(2) + blk(2)? -> clean pop below
+    add     sp, 4
+    pop     dx
+    mov     bl, dh
+    call    ehci_save_drive_toggles
+    jmp     .read_bad_ctrl
+
+.eh_n512_blk_ok:
+    add     sp, 2                           ; drop retry count
+    pop     esi                             ; ESI = slice_idx
+    pop     ebx                             ; EBX = cur 512B LBA
+    pop     ebp                             ; EBP = cur dst phys
+    pop     cx                              ; CX  = remaining 512B sectors
+
+    shr     eax, 9                          ; ratio (2, 4, or 8)
+    sub     eax, esi                        ; slices available in this block
+    movzx   edx, cx
+    cmp     eax, edx
+    jbe     .eh_n512_cnt_ok
+    mov     eax, edx
+.eh_n512_cnt_ok:
+    push    ax                              ; save copied slice count
+    push    ebx
+    shl     esi, 9
+    add     esi, edi                        ; ESI = bounce + slice * 512
+    mov     edx, eax
+    shl     edx, 7                          ; dwords to copy
+.eh_n512_cp:
+    a32 mov ebx, [fs:esi]
+    a32 mov [fs:ebp], ebx
+    add     esi, 4
+    add     ebp, 4
+    dec     edx
+    jnz     .eh_n512_cp
+    pop     ebx
+    pop     ax
+    movzx   esi, ax
+    add     ebx, esi
+    sub     cx, si
+    jmp     .eh_n512_loop
+
+.eh_n512_done:
+    add     sp, 6                           ; blk_size(2) + bounce(4)
+    pop     dx
+    jmp     .all_chunks_done
+.eh_n512_fail_hdr:
+    add     sp, 4
+    jmp     .read_bad_ctrl
 
 ; Execute single QH/qTD transfer.
 ; Inputs: AL=PID (0=OUT, 1=IN, 2=SETUP), CX=bytes, EDX=phys buf, BL=endpoint.

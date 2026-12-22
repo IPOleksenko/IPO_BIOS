@@ -1176,6 +1176,8 @@ pci_allocate_endpoint_bars:
     je      .need_mmio_alloc
     cmp     ax, (PCI_CLASS_STORAGE << 8) | PCI_SUBCLASS_NVME
     je      .need_mmio_alloc
+    cmp     ax, (PCI_CLASS_STORAGE << 8) | 0x00 ; SCSI / virtio-blk-pci
+    je      .need_mmio_alloc
     cmp     ax, (PCI_CLASS_SERIAL << 8) | PCI_SUBCLASS_USB
     je      .need_mmio_alloc
     or      byte [esp + 4], 0x02

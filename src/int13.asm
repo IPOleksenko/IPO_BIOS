@@ -281,6 +281,10 @@ dispatch_drive_read:
     je      .disp_uhci
     cmp     al, DRV_TYPE_USB_OHCI
     je      .disp_ohci
+    cmp     al, DRV_TYPE_VIRTIO_BLK
+    je      .disp_vblk
+    cmp     al, DRV_TYPE_VIRTIO_MMIO
+    je      .disp_vmmio
     cmp     al, DRV_TYPE_ATA_PIO
     jne     .disp_bad_param
 
@@ -492,6 +496,20 @@ dispatch_drive_read:
 .disp_ohci_nowrap:
     pop     cx
     loop    .disp_ohci_loop
+    jmp     .disp_ok
+
+.disp_vblk:
+    mov     ax, bp
+    mov     dh, al                          ; DH = drv_slot, ESI = pci_addr
+    call    vblk_read_sectors
+    jc      .disp_fail_04
+    jmp     .disp_ok
+
+.disp_vmmio:
+    mov     ax, bp
+    mov     dh, al                          ; DH = drv_slot, ESI = mmio_base
+    call    vmmio_read_sectors
+    jc      .disp_fail_04
     jmp     .disp_ok
 
 .disp_usb_fail:

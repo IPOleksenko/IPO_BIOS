@@ -56,14 +56,25 @@ bios_entry:
     mov     si, msg_pci_ready
     call    fw_log
 
-    ; Initialize VGA Mode 03h (80x25 text) if a display controller was found
+    ; Initialize VGA Mode 03h (80x25 text) for PCI display controllers or legacy VGA hardware
     xor     ax, ax
     mov     es, ax
     cmp     byte [es:SCRATCH_VGA_FOUND], 1
-    jne     .skip_vga_init
+    je      .init_pci_vga
 
+    mov     dx, 0x03CC
+    in      al, dx
+    cmp     al, 0xFF
+    je      .skip_vga_init
+    mov     byte [es:SCRATCH_VGA_FOUND], 1
+    mov     byte [es:SCRATCH_VGA_BUS], 0xFF
+    mov     byte [es:SCRATCH_VGA_DEVFN], 0xFF
+    jmp     short .set_vga_mode
+
+.init_pci_vga:
     call    video_option_rom_init
 
+.set_vga_mode:
     ; Delegates to Option ROM through INT 42h if loaded, else native INT 10h handler
     mov     ax, 0x0003
     int     0x10

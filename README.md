@@ -59,13 +59,13 @@ make clean
 make run
 
 # Run with a separate Boot Firmware image
-make run BOOT_FIRMWARE=path/to/IPO_Boot_Firmware.bin
+make run BOOT_FIRMWARE=path/to/boot_firmware.bin
 
 # Run with an OS disk image
 make run OS=path/to/disk.img
 
 # Run with Boot Firmware and OS disk image
-make run BOOT_FIRMWARE=path/to/IPO_Boot_Firmware.bin OS=path/to/disk.img
+make run BOOT_FIRMWARE=path/to/boot_firmware.bin OS=path/to/disk.img
 make run OS=path/to/disk.img DRIVE_TYPE=ahci   # SATA AHCI (default: ide)
 make run OS=path/to/disk.img DRIVE_TYPE=usb    # USB EHCI Mass Storage
 ```
@@ -90,7 +90,7 @@ make run AUDIO=none ...   # Disable audio connection
 
 | File | Size | Description |
 | :--- | :--- | :--- |
-| `build/.bin/bios.bin` | `<= 56 KiB` | Assembled BIOS payload (12-byte magic `"IPO_BIOS"`, entry at `+0x0C`). |
+| `build/.bin/bios_payload.bin` | `<= 56 KiB` | Assembled BIOS payload (12-byte magic `"IPO_BIOS"`, entry at `+0x0C`). |
 | `build/IPO_BIOS.bin` | `256 KiB` (`4x 64 KiB` mirrored banks) | Compiled `IPO_BIOS` ROM image for QEMU and flash chips. |
 
 ---

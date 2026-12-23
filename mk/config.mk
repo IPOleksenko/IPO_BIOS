@@ -64,7 +64,7 @@ MACHINE ?= pc
 
 # Base emulator flags
 ifneq ($(BOOT_FIRMWARE),)
-QEMU_BIOS_OPT := -bios $(BOOT_FIRMWARE) -device loader,file=$(BIOS_PAYLOAD),addr=0xFFFF0000,force-raw=on
+QEMU_BIOS_OPT := -bios $(BOOT_FIRMWARE)
 else
 QEMU_BIOS_OPT := -bios $(TARGET_BIN)
 endif

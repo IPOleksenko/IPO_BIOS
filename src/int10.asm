@@ -386,10 +386,10 @@ fw_render_header:
     mov     ax, VGA_TEXT_SEG
     mov     es, ax
 
-    ; Row 0 col 0, light green on black (0x0A)
+    ; Row 0 col 0, light cyan on black (0x0B)
     xor     di, di
     mov     si, fw_str_title
-    mov     ah, 0x0A
+    mov     ah, 0x0B
 .loop_title:
     lodsb
     test    al, al
@@ -401,7 +401,7 @@ fw_render_header:
     ; Row 0 col 66 (byte offset 132)
     mov     di, 132
     mov     si, fw_str_author
-    mov     ah, 0x0A
+    mov     ah, 0x0B
 .loop_author:
     lodsb
     test    al, al

@@ -1,5 +1,3 @@
-# BIOS build rules
-
 bios: $(BIOS_BIN)
 
 # Assemble raw bios payload (max 56 KiB)
@@ -9,7 +7,7 @@ $(BIOS_PAYLOAD): $(SRCS)
 	@size=$$(stat -c %s $@); \
 	echo "[IPO_BIOS] BIOS payload generated: $@ ($$size bytes)"; \
 	if [ $$size -gt 57344 ]; then \
-		echo "ERROR: bios.bin exceeds 56 KiB bank slot limit ($$size bytes)!" >&2; \
+		echo "ERROR: IPO_BIOS payload exceeds 56 KiB bank slot limit ($$size bytes)!" >&2; \
 		exit 1; \
 	fi
 

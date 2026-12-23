@@ -31,7 +31,7 @@ def main():
         print("ERROR: BIOS binary missing 'IPO_BIOS' magic header at offset 0x0000!", file=sys.stderr)
         sys.exit(1)
 
-    max_payload = BANK_SIZE - 8192  # 56 KiB (aligned with mk/bios.mk)
+    max_payload = BANK_SIZE - 8192  # 56 KiB (aligned with mk/build.mk)
     if len(fw_code) > max_payload:
         print(f"ERROR: BIOS code size ({len(fw_code)} bytes) exceeds max 56 KiB bank slot ({max_payload} bytes)!", file=sys.stderr)
         sys.exit(1)

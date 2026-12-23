@@ -18,7 +18,7 @@ TOOLS   := tools
 BIOS_PAYLOAD := $(BIN)/bios.bin
 
 # Final ROM image for emulation or flash chips
-BIOS_BIN := $(BUILD)/bios.bin
+BIOS_BIN := $(BUILD)/IPO_BIOS.bin
 TARGET_BIN   := $(BIOS_BIN)
 
 # Input sources
@@ -50,7 +50,7 @@ ASM_FLAGS := -f bin -I$(INC) -I$(SRC)
 
 # Emulation options
 
-# Optional separate Boot Firmware image (BOOT_FIRMWARE=/path/to/boot_firmware.bin)
+# Optional separate Boot Firmware image (BOOT_FIRMWARE=/path/to/IPO_Boot_Firmware.bin)
 BOOT_FIRMWARE ?=
 
 # Optional OS disk image (OS=/path/to/disk.img)
